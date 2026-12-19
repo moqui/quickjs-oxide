@@ -372,6 +372,41 @@ impl From<HeapLimits> for RuntimeOptions {
     }
 }
 
+/// Runtime options and the policy for growing heap storage. Kept separate
+/// so existing, exhaustive `RuntimeOptions` literals still work.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct RuntimeConfig {
+    pub options: RuntimeOptions,
+    /// Grow arena and value storage by smaller steps, trading more
+    /// reallocations for less spare capacity. Independent of GC frequency.
+    pub compact_growth: bool,
+}
+
+impl From<RuntimeOptions> for RuntimeConfig {
+    fn from(options: RuntimeOptions) -> Self {
+        Self {
+            options,
+            compact_growth: false,
+        }
+    }
+}
+
+impl RuntimeConfig {
+    /// Opt in to smaller growth steps and more frequent collection.
+    /// The heap cap and stack limits keep their defaults.
+    pub fn low_memory() -> Self {
+        Self {
+            options: RuntimeOptions {
+                min_heap: 128 << 10,
+                growth: 0.5,
+                ..RuntimeOptions::default()
+            },
+            compact_growth: true,
+        }
+    }
+}
+
 /// [`Runtime::thrown_summary`]'s reading of a thrown object.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThrownSummary {
@@ -382,7 +417,12 @@ pub struct ThrownSummary {
 
 impl Runtime {
     pub fn new(options: impl Into<RuntimeOptions>) -> Result<Runtime, HeapError> {
-        Self::initialize(options.into(), None)
+        Self::with_config(RuntimeConfig::from(options.into()))
+    }
+
+    /// Apply the growth policy before allocating the initial realm.
+    pub fn with_config(config: RuntimeConfig) -> Result<Runtime, HeapError> {
+        Self::initialize(config, None)
     }
 
     /// Installs platform services before realm initialization, including any
@@ -391,18 +431,28 @@ impl Runtime {
         options: impl Into<RuntimeOptions>,
         hooks: Box<dyn crate::host::Host>,
     ) -> Result<Runtime, HeapError> {
-        Self::initialize(options.into(), Some(hooks))
+        Self::with_host_config(RuntimeConfig::from(options.into()), hooks)
+    }
+
+    /// Create a configured runtime with platform services available at startup.
+    pub fn with_host_config(
+        config: RuntimeConfig,
+        hooks: Box<dyn crate::host::Host>,
+    ) -> Result<Runtime, HeapError> {
+        Self::initialize(config, Some(hooks))
     }
 
     fn initialize(
-        options: RuntimeOptions,
+        config: RuntimeConfig,
         mut hooks: Option<Box<dyn crate::host::Host>>,
     ) -> Result<Runtime, HeapError> {
         let clock = hooks
             .as_mut()
             .map_or(crate::host::Monotonic::NONE, |hooks| hooks.monotonic());
         let shared = hooks.as_mut().and_then(|hooks| hooks.shared_atoms());
+        let options = config.options;
         let mut heap = Heap::new(options.heap);
+        heap.gc.room.compact_growth = config.compact_growth;
         heap.gc.clock = clock;
         if let Some(shared) = shared {
             heap.strings.set_shared(shared);
@@ -515,6 +565,11 @@ impl Runtime {
         runtime.heap.set_atom_mode(crate::heap::AtomMode::Weak);
         runtime.heap.share_atoms = false;
         runtime.heap.shrink_to_fit();
+        // Tables can grow between safepoints. Never return a realm that
+        // already exceeds the host's cap after the final builtin is installed.
+        if options.heap.max_bytes != usize::MAX && runtime.heap.bytes() > options.heap.max_bytes {
+            return Err(HeapError::OutOfMemory);
+        }
         Ok(runtime)
     }
 

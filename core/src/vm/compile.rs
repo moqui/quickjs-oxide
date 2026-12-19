@@ -10,8 +10,7 @@
 //!
 //! A compilation keeps what it makes alive until it ends: a unit published
 //! but not yet instantiated is pinned, and the atoms it interns (keys, names,
-//! string constants) are held. Before the program runs, its atoms are pinned
-//! for good instead.
+//! string constants) are held. Static units pin their keys and names for good.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 
@@ -68,6 +67,15 @@ impl<'a> Compiler<'a> {
     fn with(heap: &'a mut Heap, code: Store<'a>, realm: &'a Realm, mode: AtomMode) -> Self {
         let pins = heap.code.pin_mark();
         let held = heap.held_atoms_mark();
+        // A literal can fit under the cap while the function that would
+        // own it cannot. Keep it only through compilation so a failed load
+        // leaves room for a retry. Static units pin their keys and names
+        // in publish_validated, and live functions trace their constants.
+        let mode = if heap.gc.limits.max_bytes == usize::MAX {
+            mode
+        } else {
+            AtomMode::Hold
+        };
         let mode = heap.set_atom_mode(mode);
         Compiler {
             heap,

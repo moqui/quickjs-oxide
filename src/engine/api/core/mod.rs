@@ -55,7 +55,7 @@ pub use crate::engine::value::{JsString, JsStringError};
 /// The core's value, which [`Host::promise_rejection`] receives.
 pub use oxide_core::Value as CoreValue;
 pub use oxide_core::host::{Monotonic, RejectionEvent, Stream};
-pub use oxide_core::{AtomCensus, HeapLimits, MemoryReport, RuntimeOptions};
+pub use oxide_core::{AtomCensus, HeapLimits, MemoryReport, RuntimeConfig, RuntimeOptions};
 
 #[cfg(test)]
 mod tests;
