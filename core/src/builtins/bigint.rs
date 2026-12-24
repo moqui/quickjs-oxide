@@ -70,6 +70,7 @@ fn convert(cx: &mut Cx<'_>, value: Value, constructor: bool) -> Result<Value, Th
         Kind::Bool => alloc(cx, Ok(Big::from_u64(u64::from(primitive == Value::TRUE)))),
         Kind::String => {
             let text = ops::string_text(cx.heap, primitive);
+            ops::digits_work(cx, text.len())?;
             match Big::parse_checked(&text) {
                 Some(value) => alloc(cx, value),
                 None => Err(error::throw(
@@ -152,46 +153,30 @@ pub(super) fn to_string(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
     if qjs::to_string_check(&big, radix as u32).is_err() {
         return Err(too_large(cx));
     }
+    error::work(cx, big.limbs.len() * big.limbs.len())?;
     string_text(cx, &radix_text(&big, radix as u32))
 }
 
 /// The digits of `value` in `radix`.
 pub(crate) fn radix_text(value: &Big, radix: u32) -> String {
-    if radix == 10 {
-        return value.to_string_radix10();
-    }
-    if value.is_zero() {
-        return "0".into();
+    if value.is_zero() || !radix.is_power_of_two() {
+        return value.to_text(radix);
     }
     const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    // Read the digits off the bits, low first.
     let mut out = Vec::new();
-    if radix.is_power_of_two() {
-        // Read the digits off the bits, low first.
-        let width = radix.trailing_zeros() as u64;
-        let limbs = &value.limbs;
-        let bits = limbs.len() as u64 * 64 - u64::from(limbs.last().unwrap().leading_zeros());
-        let mut position = 0;
-        while position < bits {
-            let (index, offset) = ((position / 64) as usize, position % 64);
-            let mut digit = limbs[index] >> offset;
-            if offset + width > 64 && index + 1 < limbs.len() {
-                digit |= limbs[index + 1] << (64 - offset);
-            }
-            out.push(DIGITS[(digit & u64::from(radix - 1)) as usize]);
-            position += width;
+    let width = radix.trailing_zeros() as u64;
+    let limbs = &value.limbs;
+    let bits = limbs.len() as u64 * 64 - u64::from(limbs.last().unwrap().leading_zeros());
+    let mut position = 0;
+    while position < bits {
+        let (index, offset) = ((position / 64) as usize, position % 64);
+        let mut digit = limbs[index] >> offset;
+        if offset + width > 64 && index + 1 < limbs.len() {
+            digit |= limbs[index + 1] << (64 - offset);
         }
-        if value.negative {
-            out.push(b'-');
-        }
-        out.reverse();
-        return String::from_utf8(out).expect("ASCII digits");
-    }
-    let mut rest = Big::new(false, value.limbs.clone());
-    let divisor = Big::from_u64(u64::from(radix));
-    while !rest.is_zero() {
-        let (quotient, remainder) = rest.div_rem(&divisor).expect("a non-zero divisor");
-        out.push(DIGITS[remainder.limbs.first().copied().unwrap_or(0) as usize]);
-        rest = quotient;
+        out.push(DIGITS[(digit & u64::from(radix - 1)) as usize]);
+        position += width;
     }
     if value.negative {
         out.push(b'-');

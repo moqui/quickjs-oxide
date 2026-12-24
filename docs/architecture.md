@@ -63,7 +63,7 @@ The core asks its embedder for the portable trait `oxide_core::host::Host`. Its 
 | `random_seed()` | the initial `Math.random` state | derived from the clock |
 | `promise_rejection(event, promise)` | `HostPromiseRejectionTracker` (`Rejected`, `Handled`) | ignored |
 | `read_file(path)` | `load` and `read` under `qjs --std` | the process's file system |
-| `interrupt()` | the loop's interrupt poll, about every thousand back-edges and calls | never interrupts |
+| `interrupt()` | the interrupt poll, about every thousand back-edges, calls and steps of a built-in's loop | never interrupts |
 | `monotonic()` | collection pause measurements, including realm initialization | an independent nanosecond clock; absent on unsupported targets |
 | `performance_now_ms()` | `performance.now`, `$262.agent.monotonicNow` | the original process-shared performance origin, independent of collection timing |
 | `sleep_ms(milliseconds)` | `$262.agent.sleep` | the thread's sleep service |

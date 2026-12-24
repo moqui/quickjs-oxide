@@ -266,6 +266,9 @@ pub struct GcState {
     /// `max(min_heap, (1 + growth_factor) × live)` after the last one, raised
     /// to one growth step above reserved memory when that is more.
     pub(crate) budget: usize,
+    /// Bytes of the texts built-ins are building outside the arenas, which
+    /// count to the cap ([`Heap::hold`]).
+    held: usize,
     pub min_heap: usize,
     pub growth_factor: f64,
     pub limits: HeapLimits,
@@ -307,6 +310,7 @@ impl GcState {
             allocated: 0,
             room,
             budget: DEFAULT_MIN_HEAP,
+            held: 0,
             min_heap: DEFAULT_MIN_HEAP,
             growth_factor: 2.0,
             limits,
@@ -414,6 +418,7 @@ impl Heap {
         let capped = self.gc.limits.max_bytes != usize::MAX;
         let over = |heap: &Heap| {
             heap.bytes()
+                .saturating_add(heap.gc.held)
                 .saturating_add(heap.growth_bytes(need))
                 .saturating_add(need.extra)
                 > heap.gc.limits.max_bytes
@@ -454,7 +459,8 @@ impl Heap {
         let kept = self
             .bytes()
             .saturating_mul(2)
-            .saturating_add(self.table_bytes());
+            .saturating_add(self.table_bytes())
+            .saturating_add(self.gc.held);
         let headroom = if kept >= max {
             -1
         } else {
@@ -462,6 +468,47 @@ impl Heap {
         };
         let allocated = self.gc.allocated;
         self.gc.room.set_cap_headroom(allocated, headroom);
+    }
+
+    /// Counts `bytes` more to the heap cap, for a text a built-in builds in
+    /// its own memory until the text becomes a string: past the cap it
+    /// collects first and fails with `OutOfMemory` if that does not free
+    /// enough. The caller gives the bytes back with [`Heap::release_to`].
+    pub(crate) fn hold(&mut self, bytes: usize) -> Result<(), HeapError> {
+        self.gc.held = self.gc.held.saturating_add(bytes);
+        let max = self.gc.limits.max_bytes;
+        if max == usize::MAX {
+            return Ok(());
+        }
+        let over = |heap: &Heap| heap.bytes().saturating_add(heap.gc.held) > max;
+        if over(self) {
+            self.collect();
+            if over(self) {
+                return Err(HeapError::OutOfMemory);
+            }
+        }
+        // The headroom of the safepoints was set without these bytes.
+        self.gc.room.check_cap();
+        Ok(())
+    }
+
+    /// The bytes the cap leaves for a text to hold, without a collection;
+    /// `usize::MAX` without a cap.
+    pub(crate) fn room_to_hold(&self) -> usize {
+        match self.gc.limits.max_bytes {
+            usize::MAX => usize::MAX,
+            max => max.saturating_sub(self.bytes().saturating_add(self.gc.held)),
+        }
+    }
+
+    /// The bytes [`Heap::hold`] counts now.
+    pub(crate) fn held(&self) -> usize {
+        self.gc.held
+    }
+
+    /// Ends the count of what was held after [`Heap::held`] read `held`.
+    pub(crate) fn release_to(&mut self, held: usize) {
+        self.gc.held = held;
     }
 
     /// Bytes the arenas and the value heap grow by to satisfy `need`.
@@ -489,6 +536,9 @@ impl Heap {
         let freed = self.sweep();
         let live = self.used_bytes();
         self.set_budget(live);
+        // Built-ins that allocate in bulk are asked for the interrupt at
+        // least once a collection.
+        self.vm.poll = 1;
         let gc = &mut self.gc;
         let pause = start.elapsed();
         let stats = &mut gc.stats;

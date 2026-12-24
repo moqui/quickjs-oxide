@@ -2,12 +2,7 @@
 //! high zero limbs), the representation of the heap's `BigIntRecord`. Plain
 //! schoolbook algorithms.
 
-use alloc::{
-    format,
-    string::{String, ToString},
-    vec,
-    vec::Vec,
-};
+use alloc::{string::String, vec, vec::Vec};
 use core::cmp::Ordering;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -287,37 +282,54 @@ impl Big {
         }
     }
 
-    pub fn to_string_radix10(&self) -> String {
+    /// The digits in `radix` (2 to 36), as many at a time as one limb holds.
+    pub fn to_text(&self, radix: u32) -> String {
+        const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
         if self.is_zero() {
             return "0".into();
         }
-        const CHUNK: u64 = 10_000_000_000_000_000_000;
-        let mut chunks = Vec::new();
+        let (chunk, width) = digit_chunk(radix);
         let mut rest = self.limbs.clone();
+        // The lowest digit first.
+        let mut text = Vec::new();
         while !rest.is_empty() {
             let mut remainder = 0u128;
             for limb in rest.iter_mut().rev() {
                 let current = (remainder << 64) | u128::from(*limb);
-                *limb = (current / u128::from(CHUNK)) as u64;
-                remainder = current % u128::from(CHUNK);
+                *limb = (current / u128::from(chunk)) as u64;
+                remainder = current % u128::from(chunk);
             }
             trim(&mut rest);
-            chunks.push(remainder as u64);
+            let mut digits = remainder as u64;
+            for _ in 0..width {
+                if digits == 0 && rest.is_empty() {
+                    break;
+                }
+                text.push(DIGITS[(digits % u64::from(radix)) as usize]);
+                digits /= u64::from(radix);
+            }
         }
-        let mut text = String::new();
         if self.negative {
-            text.push('-');
+            text.push(b'-');
         }
-        text.push_str(&chunks.pop().unwrap().to_string());
-        for chunk in chunks.iter().rev() {
-            text.push_str(&format!("{chunk:019}"));
-        }
-        text
+        text.reverse();
+        String::from_utf8(text).expect("ASCII digits")
     }
 
     /// `StringToBigInt` over trimmed text: decimal with an optional sign,
     /// or a `0x`, `0o`, `0b` literal.
     pub fn parse(text: &str) -> Option<Big> {
+        Self::read(text, false)
+    }
+
+    /// [`Big::parse`] for a comparison with a BigInt: of digits that make a
+    /// value past every BigInt only as many are read as still do, so its
+    /// order is the text's.
+    pub fn parse_to_compare(text: &str) -> Option<Big> {
+        Self::read(text, true)
+    }
+
+    fn read(text: &str, compare: bool) -> Option<Big> {
         let text = text.trim_matches(|c: char| {
             c.is_whitespace() || c == '\u{FEFF}' || c == '\u{2028}' || c == '\u{2029}'
         });
@@ -342,19 +354,29 @@ impl Big {
         if digits.is_empty() {
             return None;
         }
-        let mut limbs: Vec<u64> = Vec::new();
-        for c in digits.chars() {
-            let digit = c.to_digit(radix)?;
-            let mut carry = u128::from(digit);
-            for limb in limbs.iter_mut() {
-                let current = u128::from(*limb) * u128::from(radix) + carry;
-                *limb = current as u64;
-                carry = current >> 64;
+        let mut digits = digits;
+        if compare {
+            if !digits.chars().all(|c| c.is_digit(radix)) {
+                return None;
             }
-            if carry != 0 {
-                limbs.push(carry as u64);
+            // Each digit after the first is at least `ilog2(radix)` bits.
+            let most = (MAX_LIMBS + 2) * 64 / radix.ilog2() as usize + 1;
+            digits = digits.trim_start_matches('0');
+            digits = &digits[..digits.len().min(most)];
+        }
+        let (_, width) = digit_chunk(radix);
+        let mut limbs: Vec<u64> = Vec::new();
+        let (mut value, mut scale, mut count) = (0u64, 1u64, 0);
+        for c in digits.chars() {
+            value = value * u64::from(radix) + u64::from(c.to_digit(radix)?);
+            scale *= u64::from(radix);
+            count += 1;
+            if count == width {
+                scale_and_add(&mut limbs, scale, value);
+                (value, scale, count) = (0, 1, 0);
             }
         }
+        scale_and_add(&mut limbs, scale, value);
         Some(Big::new(negative, limbs))
     }
 
@@ -729,7 +751,33 @@ fn shr_mag(limbs: &[u64], shift: u64) -> Vec<u64> {
     out
 }
 
-/// Schoolbook long division, one bit at a time past a one-limb divisor.
+/// The most digits of `radix` one limb holds: their count of values and
+/// their number.
+fn digit_chunk(radix: u32) -> (u64, usize) {
+    let radix = u64::from(radix);
+    let (mut chunk, mut width) = (radix, 1);
+    while let Some(next) = chunk.checked_mul(radix) {
+        chunk = next;
+        width += 1;
+    }
+    (chunk, width)
+}
+
+/// `limbs = limbs * scale + add`.
+fn scale_and_add(limbs: &mut Vec<u64>, scale: u64, add: u64) {
+    let mut carry = u128::from(add);
+    for limb in limbs.iter_mut() {
+        let current = u128::from(*limb) * u128::from(scale) + carry;
+        *limb = current as u64;
+        carry = current >> 64;
+    }
+    if carry != 0 {
+        limbs.push(carry as u64);
+    }
+}
+
+/// Schoolbook long division, a quotient limb at a time (Knuth, The Art of
+/// Computer Programming, volume 2, 4.3.1, algorithm D).
 fn div_rem_mag(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
     if cmp_mag(a, b) == Ordering::Less {
         return (Vec::new(), a.to_vec());
@@ -748,25 +796,57 @@ fn div_rem_mag(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
         trim(&mut remainder);
         return (quotient, remainder);
     }
-    let bits = bit_length(a);
-    let mut quotient = vec![0u64; a.len()];
-    let mut remainder: Vec<u64> = Vec::new();
-    for bit in (0..bits).rev() {
-        remainder = shl_mag(&remainder, 1);
-        if a[(bit / 64) as usize] >> (bit % 64) & 1 == 1 {
-            if remainder.is_empty() {
-                remainder.push(1);
-            } else {
-                remainder[0] |= 1;
+    // Shifted so that the divisor's top bit is set: a quotient limb
+    // estimated from the top limbs is then at most two too large.
+    let shift = u64::from(b[b.len() - 1].leading_zeros());
+    let divisor = shl_mag(b, shift);
+    let mut rest = shl_mag(a, shift);
+    rest.resize(a.len() + 1, 0);
+    let len = divisor.len();
+    let (top, second) = (u128::from(divisor[len - 1]), u128::from(divisor[len - 2]));
+    let mut quotient = vec![0u64; a.len() - len + 1];
+    for at in (0..quotient.len()).rev() {
+        let part = &mut rest[at..=at + len];
+        let head = (u128::from(part[len]) << 64) | u128::from(part[len - 1]);
+        let (mut digit, mut left) = (head / top, head % top);
+        while digit >> 64 != 0 || digit * second > ((left << 64) | u128::from(part[len - 2])) {
+            digit -= 1;
+            left += top;
+            if left >> 64 != 0 {
+                break;
             }
         }
-        if cmp_mag(&remainder, b) != Ordering::Less {
-            remainder = sub_mag(&remainder, b);
-            quotient[(bit / 64) as usize] |= 1 << (bit % 64);
+        // part -= digit * divisor
+        let (mut carry, mut borrow) = (0u128, false);
+        for (limb, &by) in part.iter_mut().zip(&divisor) {
+            let product = digit * u128::from(by) + carry;
+            carry = product >> 64;
+            (*limb, borrow) = subtract(*limb, product as u64, borrow);
         }
+        (part[len], borrow) = subtract(part[len], carry as u64, borrow);
+        if borrow {
+            // One too large still: the divisor goes back once.
+            digit -= 1;
+            let mut carry = 0u128;
+            for (limb, &by) in part.iter_mut().zip(&divisor) {
+                let sum = u128::from(*limb) + u128::from(by) + carry;
+                *limb = sum as u64;
+                carry = sum >> 64;
+            }
+            part[len] = part[len].wrapping_add(carry as u64);
+        }
+        quotient[at] = digit as u64;
     }
     trim(&mut quotient);
-    (quotient, remainder)
+    trim(&mut rest);
+    (quotient, shr_mag(&rest, shift))
+}
+
+/// `a - b - borrow` and the borrow out of it.
+fn subtract(a: u64, b: u64, borrow: bool) -> (u64, bool) {
+    let (difference, first) = a.overflowing_sub(b);
+    let (difference, second) = difference.overflowing_sub(u64::from(borrow));
+    (difference, first || second)
 }
 
 /// Two's complement in `len` limbs.
@@ -814,7 +894,7 @@ mod tests {
         let two_256 = Big::from_i64(1).shl(&Big::from_i64(256)).ok().unwrap();
         let baseline = two_256.sub(&Big::from_i64(1)).ok().unwrap();
         assert_eq!(
-            baseline.to_string_radix10(),
+            baseline.to_text(10),
             "115792089237316195423570985008687907853269984665640564039457584007913129639935"
         );
         let x = baseline.bit_xor(&Big::from_i64(5));
@@ -831,29 +911,26 @@ mod tests {
                 .mul(&big("-987654321"))
                 .ok()
                 .unwrap()
-                .to_string_radix10(),
+                .to_text(10),
             "-121932631124828532112482853211126352690"
         );
         let (q, r) = big("-121932631124828532112482853211126352697")
             .div_rem(&big("123456789012345678901234567890"))
             .ok()
             .unwrap();
-        assert_eq!(q.to_string_radix10(), "-987654321");
-        assert_eq!(r.to_string_radix10(), "-7");
-        assert_eq!(big("-5").bit_and(&big("3")).to_string_radix10(), "3");
-        assert_eq!(big("-5").bit_or(&big("3")).to_string_radix10(), "-5");
-        assert_eq!(big("-5").bit_not().to_string_radix10(), "4");
+        assert_eq!(q.to_text(10), "-987654321");
+        assert_eq!(r.to_text(10), "-7");
+        assert_eq!(big("-5").bit_and(&big("3")).to_text(10), "3");
+        assert_eq!(big("-5").bit_or(&big("3")).to_text(10), "-5");
+        assert_eq!(big("-5").bit_not().to_text(10), "4");
+        assert_eq!(big("-5").shl(&big("-1")).ok().unwrap().to_text(10), "-3");
         assert_eq!(
-            big("-5").shl(&big("-1")).ok().unwrap().to_string_radix10(),
-            "-3"
-        );
-        assert_eq!(
-            big("2").pow(&big("100")).ok().unwrap().to_string_radix10(),
+            big("2").pow(&big("100")).ok().unwrap().to_text(10),
             "1267650600228229401496703205376"
         );
         assert_eq!(big("0x10"), Big::from_i64(16));
         assert_eq!(
-            Big::from_f64(-1e20).unwrap().to_string_radix10(),
+            Big::from_f64(-1e20).unwrap().to_text(10),
             "-100000000000000000000"
         );
     }

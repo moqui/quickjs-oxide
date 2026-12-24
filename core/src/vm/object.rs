@@ -1157,6 +1157,7 @@ pub(crate) fn own_property_keys(
         _ => ordinary_own_keys(cx, object),
     };
     root_keys(cx, &keys);
+    error::work(cx, keys.len())?;
     Ok(keys)
 }
 
@@ -1780,6 +1781,7 @@ pub(crate) fn list_from_array_like(cx: &mut Cx<'_>, value: Value) -> Result<Vec<
 
 /// `CreateArrayFromList`.
 pub(crate) fn array_from_list(cx: &mut Cx<'_>, list: &[Value]) -> Result<ObjectId, Throw> {
+    error::work(cx, list.len())?;
     let prototype = cx.realm.intrinsic(Intrinsic::ArrayPrototype);
     let mark = cx.heap.roots().mark();
     for &value in list {
@@ -1926,6 +1928,7 @@ pub(crate) fn set_integrity_level(
     let result = (|| {
         let keys = own_property_keys(cx, object)?;
         for key in keys {
+            error::step(cx)?;
             let descriptor = if frozen {
                 match get_own_property(cx, object, key)? {
                     Some(current) if current.is_accessor() => Descriptor {
@@ -1968,6 +1971,7 @@ pub(crate) fn test_integrity_level(
     let mark = cx.heap.roots().mark();
     let result = (|| {
         for key in own_property_keys(cx, object)? {
+            error::step(cx)?;
             if let Some(current) = get_own_property(cx, object, key)? {
                 if current.configurable == Some(true) {
                     return Ok(false);
@@ -1991,6 +1995,7 @@ pub(crate) fn enumerable_own_keys(
 ) -> Result<Vec<PropertyKey>, Throw> {
     let mut keys = Vec::new();
     for key in own_property_keys(cx, object)? {
+        error::step(cx)?;
         if matches!(key.kind(), KeyKind::Symbol(_)) {
             continue;
         }
@@ -2017,6 +2022,7 @@ pub(crate) fn copy_own_enumerable(
     mut store: impl FnMut(&mut Cx<'_>, PropertyKey, Value) -> Result<(), Throw>,
 ) -> Result<(), Throw> {
     for key in own_property_keys(cx, from)? {
+        error::step(cx)?;
         if excluded.contains(&key) {
             continue;
         }

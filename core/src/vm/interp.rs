@@ -974,6 +974,7 @@ pub(super) fn call_from_rust(
 /// gives every C function call a stack frame).
 #[inline(never)]
 fn native_from_rust(cx: &mut Cx<'_>, native: Native, site: CallSite) -> Result<Value, Throw> {
+    error::step_into_native(cx)?;
     if core::mem::take(&mut cx.heap.vm.frameless_native) || native.frameless() {
         return native::call(cx, native, site);
     }

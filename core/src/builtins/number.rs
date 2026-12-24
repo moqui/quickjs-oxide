@@ -76,7 +76,7 @@ pub(super) fn constructor(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thro
         let numeric = ops::to_numeric(cx, value)?;
         if numeric.as_bigint().is_some() {
             // The decimal text parses to the correctly rounded number.
-            let text = ops::big(cx.heap, numeric).to_string_radix10();
+            let text = ops::big(cx.heap, numeric).to_text(10);
             let units: Vec<u16> = text.encode_utf16().collect();
             number::number(number::parse(&units))
         } else {

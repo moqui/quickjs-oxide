@@ -161,7 +161,7 @@ impl Printer<'_, '_> {
                 }
             }
             Kind::BigInt => {
-                let text = super::ops::big(self.cx.heap, value).to_string_radix10();
+                let text = super::ops::big(self.cx.heap, value).to_text(10);
                 self.out.push_str(&text);
                 self.out.push('n');
             }
@@ -650,7 +650,7 @@ impl Printer<'_, '_> {
                         // QuickJS prints a 64-bit element as a C integer,
                         // without the `n`.
                         Ok(Some(value)) if value.kind() == Kind::BigInt => {
-                            let text = super::ops::big(self.cx.heap, value).to_string_radix10();
+                            let text = super::ops::big(self.cx.heap, value).to_text(10);
                             self.out.push_str(&text);
                         }
                         Ok(Some(value)) => self.value(value),

@@ -8,7 +8,7 @@ use super::to_string_id;
 use crate::value::Value;
 use crate::vm::native::CallSite;
 use crate::vm::number::number;
-use crate::vm::{Cx, Output, Throw, ops, radix};
+use crate::vm::{Cx, Output, Throw, error, ops, radix};
 
 /// qjs's `performance.now()`: milliseconds on a monotonic clock.
 pub(super) fn performance_now(cx: &mut Cx<'_>, _: CallSite) -> Result<Value, Throw> {
@@ -47,6 +47,7 @@ pub(super) fn parse_int(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
         Some(radix) => radix,
         None => crate::vm::number::to_int32(ops::to_number(cx, radix)?),
     };
+    error::work(cx, cx.heap.string_len(input))?;
     let units: Vec<u16> = cx.heap.string(input).repr().units().collect();
     Ok(number(radix::parse_int(&units, radix)))
 }
@@ -54,6 +55,7 @@ pub(super) fn parse_int(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
 pub(super) fn parse_float(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let input = site.arg(cx, 0);
     let input = to_string_id(cx, input)?;
+    error::work(cx, cx.heap.string_len(input))?;
     let units: Vec<u16> = cx.heap.string(input).repr().units().collect();
     Ok(number(radix::parse_float(&units)))
 }

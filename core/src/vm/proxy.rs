@@ -594,6 +594,7 @@ pub(crate) fn own_keys(cx: &mut Cx<'_>, proxy: ObjectId) -> Result<Vec<PropertyK
         let length = object::length_of_array_like(cx, array)?;
         let mut keys: Vec<PropertyKey> = Vec::new();
         for index in 0..length {
+            error::step(cx)?;
             let element_key = object::number_key(cx, index as f64)?;
             let element = super::property::get(cx, result, element_key)?;
             if element.as_string().is_none() && element.as_symbol().is_none() {
@@ -608,6 +609,7 @@ pub(crate) fn own_keys(cx: &mut Cx<'_>, proxy: ObjectId) -> Result<Vec<PropertyK
             keys.push(key);
         }
         for (index, key) in keys.iter().enumerate().skip(1) {
+            error::work(cx, index)?;
             if keys[..index].contains(key) {
                 return Err(error::type_error(cx, "proxy: duplicate property"));
             }
@@ -618,6 +620,7 @@ pub(crate) fn own_keys(cx: &mut Cx<'_>, proxy: ObjectId) -> Result<Vec<PropertyK
         let mut nonconfigurable = Vec::new();
         let mut configurable = Vec::new();
         for key in target_keys {
+            error::step(cx)?;
             match object::get_own_property(cx, target, key)? {
                 Some(descriptor) if descriptor.configurable == Some(false) => {
                     nonconfigurable.push(key);
@@ -629,15 +632,15 @@ pub(crate) fn own_keys(cx: &mut Cx<'_>, proxy: ObjectId) -> Result<Vec<PropertyK
             return Ok(keys);
         }
         let mut unchecked = keys.clone();
-        let mut take = |cx: &mut Cx<'_>, key: PropertyKey, message: &str| match unchecked
-            .iter()
-            .position(|&k| k == key)
-        {
-            Some(position) => {
-                unchecked.remove(position);
-                Ok(())
+        let mut take = |cx: &mut Cx<'_>, key: PropertyKey, message: &str| {
+            error::work(cx, unchecked.len())?;
+            match unchecked.iter().position(|&k| k == key) {
+                Some(position) => {
+                    unchecked.remove(position);
+                    Ok(())
+                }
+                None => Err(error::type_error(cx, message)),
             }
-            None => Err(error::type_error(cx, message)),
         };
         for key in nonconfigurable {
             take(

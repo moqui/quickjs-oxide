@@ -555,7 +555,8 @@ pub(crate) fn to_string(cx: &mut Cx<'_>, value: Value) -> Result<Value, Throw> {
             if qjs::to_string_check(&value, 10).is_err() {
                 return Err(error::range_error(cx, "BigInt is too large to allocate"));
             }
-            alloc_text(cx, &value.to_string_radix10())
+            error::work(cx, value.limbs.len() * value.limbs.len())?;
+            alloc_text(cx, &value.to_text(10))
         }
         Kind::Object => {
             let primitive = to_primitive(cx, value, Hint::String)?;
@@ -578,7 +579,9 @@ pub(crate) fn to_number(cx: &mut Cx<'_>, value: Value) -> Result<f64, Throw> {
         Kind::Null => Ok(0.0),
         Kind::Bool => Ok(if value == Value::TRUE { 1.0 } else { 0.0 }),
         Kind::String => {
-            let repr = &cx.heap.string(value.as_string().unwrap()).repr();
+            let string = value.as_string().unwrap();
+            error::work(cx, cx.heap.string_len(string))?;
+            let repr = &cx.heap.string(string).repr();
             Ok(number::parse(&repr.units().collect::<Vec<_>>()))
         }
         Kind::Symbol => Err(error::type_error(cx, "cannot convert symbol to number")),
@@ -647,6 +650,20 @@ fn key_from_text(cx: &mut Cx<'_>, text: &str) -> Result<PropertyKey, Throw> {
 }
 
 // ---- BigInt ----
+
+/// The work of reading `count` digits as a BigInt: each chunk of them
+/// scales what is read so far.
+pub(crate) fn digits_work(cx: &mut Cx<'_>, count: usize) -> Result<(), Throw> {
+    let chunks = count / 16;
+    error::work(cx, count.saturating_add(chunks.saturating_mul(chunks)))
+}
+
+/// `StringToBigInt` of an operand compared with a BigInt.
+fn big_of_text(cx: &mut Cx<'_>, value: Value) -> Result<Option<Big>, Throw> {
+    let text = string_text(cx.heap, value);
+    digits_work(cx, text.len())?;
+    Ok(Big::parse_to_compare(&text))
+}
 
 pub(crate) fn big(heap: &Heap, value: Value) -> Big {
     let record = heap.bigint(value.as_bigint().expect("a BigInt"));
@@ -758,6 +775,7 @@ fn numeric(cx: &mut Cx<'_>, op: Arith, x: Value, y: Value) -> Result<Value, Thro
         (false, false) => Ok(number_op(op, a.as_f64().unwrap(), b.as_f64().unwrap())),
         (true, true) => {
             let (a, b) = (big(cx.heap, a), big(cx.heap, b));
+            let (len, other) = (a.limbs.len(), b.limbs.len());
             let result = match op {
                 Arith::Add => qjs::add(&a, &b, false),
                 Arith::Sub => qjs::add(&a, &b, true),
@@ -772,6 +790,17 @@ fn numeric(cx: &mut Cx<'_>, op: Arith, x: Value, y: Value) -> Result<Value, Thro
                 Arith::BitOr => qjs::logic(&a, &b, Big::bit_or),
                 Arith::BitXor => qjs::logic(&a, &b, Big::bit_xor),
             };
+            // The limbs the operation read, counted once it is done: each is
+            // bounded by the largest BigInt.
+            error::work(
+                cx,
+                match (op, &result) {
+                    (Arith::Mul, _) => len * other,
+                    (Arith::Div | Arith::Mod, _) => len.saturating_sub(other) * other,
+                    (Arith::Pow, Ok(power)) => power.limbs.len() * power.limbs.len(),
+                    _ => len + other,
+                },
+            )?;
             big_value(cx, result)
         }
         _ => Err(mixed(cx, op)),
@@ -882,12 +911,11 @@ fn less(cx: &mut Cx<'_>, x: Value, y: Value, left_first: bool) -> Result<Option<
         if let (Some(a), Some(b)) = (px.as_string(), py.as_string()) {
             return Ok(Some(string_cmp(cx.heap, a, b) == Ordering::Less));
         }
-        let parse_big = |cx: &Cx<'_>, value: Value| Big::parse(&string_text(cx.heap, value));
         if px.as_bigint().is_some() && py.as_string().is_some() {
-            return Ok(parse_big(cx, py).map(|b| big(cx.heap, px).cmp(&b) == Ordering::Less));
+            return Ok(big_of_text(cx, py)?.map(|b| big(cx.heap, px).cmp(&b) == Ordering::Less));
         }
         if px.as_string().is_some() && py.as_bigint().is_some() {
-            return Ok(parse_big(cx, px).map(|a| a.cmp(&big(cx.heap, py)) == Ordering::Less));
+            return Ok(big_of_text(cx, px)?.map(|a| a.cmp(&big(cx.heap, py)) == Ordering::Less));
         }
         let a = to_numeric(cx, px)?;
         let b = to_numeric(cx, py)?;
@@ -972,7 +1000,7 @@ pub(crate) fn loose_eq(cx: &mut Cx<'_>, x: Value, y: Value) -> Result<bool, Thro
             let a = to_number(cx, x)?;
             Some(a) == y.as_f64()
         }
-        (C::BigInt, C::String) => match Big::parse(&string_text(cx.heap, y)) {
+        (C::BigInt, C::String) => match big_of_text(cx, y)? {
             Some(b) => big(cx.heap, x) == b,
             None => false,
         },

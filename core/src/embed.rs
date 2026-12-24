@@ -1061,7 +1061,7 @@ impl NativeCx<'_> {
     /// A BigInt value in decimal; `None` for any other value.
     pub fn bigint_decimal(&self, value: Value) -> Option<String> {
         value.as_bigint()?;
-        Some(ops::big(self.heap, value).to_string_radix10())
+        Some(ops::big(self.heap, value).to_text(10))
     }
 
     /// A new symbol with `description` (`Symbol(description)`).
@@ -1395,7 +1395,7 @@ impl Runtime {
     /// A BigInt value in decimal; `None` for any other value.
     pub fn bigint_decimal(&self, value: Value) -> Option<String> {
         value.as_bigint()?;
-        Some(ops::big(&self.heap, value).to_string_radix10())
+        Some(ops::big(&self.heap, value).to_text(10))
     }
 
     /// [`NativeCx::new_symbol`].

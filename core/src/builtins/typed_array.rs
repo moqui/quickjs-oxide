@@ -12,6 +12,7 @@ use core::cmp::Ordering;
 
 use super::bigint::to_index;
 use super::buffer::{is_buffer, new_array_buffer};
+use super::joined::{Growth, Joined, building, fits};
 use super::{Native, accessor, getter, methods};
 use crate::heap::HeapError;
 use crate::heap::buffer::{ElementKind, View};
@@ -394,6 +395,7 @@ fn construct(cx: &mut Cx<'_>, site: CallSite, kind: ElementKind) -> Result<Value
             let length = internal::length_of_array_like(cx, source)?;
             let object = allocate(cx, kind, prototype, length)?;
             for index in 0..length {
+                error::step(cx)?;
                 let key = internal::number_key(cx, index as f64)?;
                 let value = internal::get_property(cx, source, key)?;
                 set(cx, object, index as usize, value)?;
@@ -449,6 +451,7 @@ fn copy_elements(
     to: usize,
     count: usize,
 ) -> Result<(), Throw> {
+    error::work(cx, count)?;
     let (source_view, source_buffer) = typed::view(cx.heap, source);
     let (target_view, target_buffer) = typed::view(cx.heap, target);
     if source_view.kind == target_view.kind {
@@ -597,6 +600,7 @@ pub(super) fn from(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let length = internal::length_of_array_like(cx, array_like)?;
     let target = create_from_constructor(cx, constructor, length)?;
     for index in 0..length {
+        error::step(cx)?;
         let key = internal::number_key(cx, index as f64)?;
         let value = internal::get_property(cx, array_like, key)?;
         let value = map(cx, value, index as usize)?;
@@ -849,6 +853,7 @@ pub(super) fn fill(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
         return Err(error::type_error(cx, OUT_OF_BOUNDS));
     };
     let last = last.min(length);
+    error::work(cx, last.saturating_sub(first))?;
     let (view, buffer) = typed::view(cx.heap, object);
     let size = kind.size();
     let store = typed::buffer_mut(cx.heap, buffer);
@@ -894,6 +899,7 @@ fn search(cx: &mut Cx<'_>, site: CallSite, mode: u8) -> Result<Value, Throw> {
     if length == 0 {
         return Ok(not_found);
     }
+    error::work(cx, length)?;
     let target = site.arg(cx, 0);
     let from = site.arg(cx, 1);
     if mode == 2 {
@@ -1039,6 +1045,7 @@ pub(super) fn reduce_right(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thr
 
 pub(super) fn reverse(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let (object, length) = this_typed(cx, &site)?;
+    error::work(cx, length)?;
     let (view, buffer) = typed::view(cx.heap, object);
     let size = view.kind.size();
     let store = typed::buffer_mut(cx.heap, buffer);
@@ -1098,6 +1105,7 @@ pub(super) fn set_method(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw
         return Err(error::range_error(cx, "invalid array length"));
     }
     for index in 0..source_length {
+        error::step(cx)?;
         let key = internal::number_key(cx, index as f64)?;
         let value = internal::get_property(cx, source, key)?;
         typed::set_element(cx, target, offset + index as f64, value)?;
@@ -1148,6 +1156,7 @@ fn sorted(
     length: usize,
     comparator: Value,
 ) -> Result<Vec<Value>, Throw> {
+    error::work(cx, length)?;
     let mut values = Vec::with_capacity(length);
     for index in 0..length {
         let value = get(cx, object, index)?;
@@ -1156,6 +1165,7 @@ fn sorted(
     }
     super::array::merge_sort_by(cx, &mut values, |cx, x, y| {
         if comparator.is_undefined() {
+            error::step(cx)?;
             return Ok(default_compare(cx, x, y));
         }
         let result = crate::vm::call(cx, comparator, Value::UNDEFINED, &[x, y])?;
@@ -1204,6 +1214,7 @@ pub(super) fn to_sorted(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
 pub(super) fn to_reversed(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let (object, length) = this_typed(cx, &site)?;
     let result = same_type(cx, object, length as u64)?;
+    error::work(cx, length)?;
     for index in 0..length {
         let value = get(cx, object, length - 1 - index)?;
         set(cx, result, index, value)?;
@@ -1232,6 +1243,7 @@ pub(super) fn with(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
         return Err(error::range_error(cx, "invalid array index"));
     }
     let result = same_type(cx, object, length as u64)?;
+    error::work(cx, length)?;
     for index in 0..length {
         let element = if index as f64 == actual {
             value
@@ -1266,24 +1278,28 @@ pub(super) fn subarray(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> 
 
 pub(super) fn to_locale_string(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let (object, length) = this_typed(cx, &site)?;
-    let mut joined: Vec<u16> = Vec::new();
     let key = cx
         .heap
         .property_key_pinned("toLocaleString")
         .map_err(|error| error::heap_error(cx, error))?;
-    for index in 0..length {
-        if index > 0 {
-            joined.push(u16::from(b','));
+    building(cx, |cx| {
+        let mut joined = Joined::with_capacity(0);
+        let mut growth = Growth::new();
+        for index in 0..length {
+            growth.check(cx, &joined)?;
+            if index > 0 {
+                joined.push_byte(b',');
+            }
+            let value = get(cx, object, index)?;
+            if value.is_undefined() || value.is_null() {
+                continue;
+            }
+            let text = internal::invoke(cx, value, key, &[])?;
+            let text = ops::to_string(cx, text)?;
+            joined.push_string(cx, text.as_string().unwrap());
         }
-        let value = get(cx, object, index)?;
-        if value.is_undefined() || value.is_null() {
-            continue;
-        }
-        let text = internal::invoke(cx, value, key, &[])?;
-        let text = ops::to_string(cx, text)?;
-        joined.extend(ops::units(cx.heap, text.as_string().unwrap()));
-    }
-    super::string_units(cx, &joined)
+        growth.finish(cx, joined)
+    })
 }
 
 // ---- Uint8Array base64 and hex ----
@@ -1358,7 +1374,10 @@ fn last_chunk(cx: &mut Cx<'_>, options: Value) -> Result<super::base64::LastChun
 
 fn string_argument(cx: &mut Cx<'_>, value: Value) -> Result<Vec<u16>, Throw> {
     match value.as_string() {
-        Some(string) => Ok(ops::units(cx.heap, string)),
+        Some(string) => {
+            error::work(cx, cx.heap.string_len(string))?;
+            Ok(ops::units(cx.heap, string))
+        }
         None => Err(error::type_error(cx, "expected string")),
     }
 }
@@ -1465,6 +1484,8 @@ pub(super) fn to_base64(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
     let Some(length) = typed::length(cx.heap, object) else {
         return Err(error::type_error(cx, OUT_OF_BOUNDS));
     };
+    error::work(cx, length)?;
+    fits(cx, length.div_ceil(3) * 4)?;
     let bytes = bytes_of(cx, object, length);
     let text = super::base64::encode_base64(&bytes, url, omit);
     super::string_text(cx, &text)
@@ -1475,6 +1496,8 @@ pub(super) fn to_hex(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let Some(length) = typed::length(cx.heap, object) else {
         return Err(error::type_error(cx, OUT_OF_BOUNDS));
     };
+    error::work(cx, length)?;
+    fits(cx, length.saturating_mul(2))?;
     let bytes = bytes_of(cx, object, length);
     let mut text = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

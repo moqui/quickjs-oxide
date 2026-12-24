@@ -767,6 +767,7 @@ fn copy_set(cx: &mut Cx<'_>, set: ObjectId) -> Result<ObjectId, Throw> {
     let result = new_collection(cx, InternalTag::Set, prototype)?;
     let cursor = cx.heap.table_cursor(set);
     while let Some((key, _)) = cx.heap.table_next(set, &cursor) {
+        error::step(cx)?;
         set_entry(cx, result, key, Value::EMPTY)?;
     }
     Ok(result)
@@ -782,6 +783,7 @@ fn each_original(
 ) -> Result<bool, Throw> {
     let cursor = cx.heap.table_cursor(set);
     while let Some((key, _)) = cx.heap.table_next(set, &cursor) {
+        error::step(cx)?;
         let mark = cx.heap.roots().mark();
         root(cx, key);
         let result = visit(cx, key);
@@ -877,6 +879,7 @@ pub(super) fn set_difference(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, T
         // deletions here.
         let cursor = cx.heap.table_cursor(result);
         while let Some((value, _)) = cx.heap.table_next(result, &cursor) {
+            error::step(cx)?;
             let mark = cx.heap.roots().mark();
             root(cx, value);
             let found = record.has(cx, value);

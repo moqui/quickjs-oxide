@@ -1,13 +1,136 @@
 //! A string result built as bytes while every unit fits in one, else as
 //! UTF-16: a Latin-1 result is never widened and narrowed again, and a
 //! widened one holds a unit past Latin-1, so it is canonical UTF-16 with no
-//! narrowing scan.
+//! narrowing scan. A text whose length is not known beforehand is held to the
+//! string limit and the heap cap while it grows ([`Growth`]).
 
 use crate::heap::string::StringRepr;
 use crate::value::{StringId, Value};
 use crate::vm::error;
 use crate::vm::{Cx, Throw};
 use alloc::vec::Vec;
+
+/// Runs `build`, which counts its texts to the heap cap as they grow
+/// ([`Growth`]); however it ends, they count no longer.
+pub(crate) fn building<T>(
+    cx: &mut Cx<'_>,
+    build: impl FnOnce(&mut Cx<'_>) -> Result<T, Throw>,
+) -> Result<T, Throw> {
+    let held = cx.heap.held();
+    let result = build(cx);
+    cx.heap.release_to(held);
+    result
+}
+
+/// Counts a list a built-in keeps in its own memory to the heap cap, as it
+/// takes entry `index` of `bytes`: 1,024 entries at a time. Within
+/// [`building`].
+#[inline]
+pub(crate) fn list_entry(cx: &mut Cx<'_>, index: usize, bytes: usize) -> Result<(), Throw> {
+    const ENTRIES: usize = 1024;
+    if index % ENTRIES != ENTRIES - 1 {
+        return Ok(());
+    }
+    cx.heap
+        .hold(ENTRIES * bytes)
+        .map_err(|error| error::heap_error(cx, error))
+}
+
+/// Fails when a text of `bytes`, about to be built in one go, does not fit
+/// under the heap cap.
+pub(crate) fn fits(cx: &mut Cx<'_>, bytes: usize) -> Result<(), Throw> {
+    if bytes < Growth::STEP {
+        return Ok(());
+    }
+    building(cx, |cx| {
+        cx.heap
+            .hold(bytes)
+            .map_err(|error| error::heap_error(cx, error))
+    })
+}
+
+/// The text `build` makes within the units it is given, or `None` when it
+/// would be longer: the string limit, or what the heap cap leaves (after a
+/// collection, when that is too little at first).
+pub(crate) fn within_bounds<T>(
+    cx: &mut Cx<'_>,
+    build: impl Fn(usize) -> Option<T>,
+) -> Result<T, Throw> {
+    const LIMIT: usize = super::string::MAX_STRING;
+    let units = |cx: &Cx<'_>| (cx.heap.room_to_hold() / 2).min(LIMIT);
+    let mut most = units(cx);
+    let mut built = build(most);
+    if built.is_none() && most < LIMIT {
+        cx.heap.collect();
+        most = units(cx);
+        built = build(most);
+    }
+    built.ok_or_else(|| {
+        if most < LIMIT {
+            error::out_of_memory(cx)
+        } else {
+            error::string_too_long(cx)
+        }
+    })
+}
+
+/// The bounds of a [`Joined`] text while it grows: the string length limit
+/// and the heap cap, both looked at when the text has grown by an eighth (at
+/// least [`Growth::STEP`] units) since the last look. Within [`building`].
+pub(crate) struct Growth {
+    /// The length at which to look again.
+    next: usize,
+    /// The bytes counted to the heap cap so far.
+    held: usize,
+}
+
+impl Growth {
+    /// The most units a caller adds between two checks from one source, and
+    /// the shortest text the cap is asked about.
+    pub(crate) const STEP: usize = 1 << 14;
+
+    pub(crate) const fn new() -> Self {
+        Growth {
+            next: Self::STEP,
+            held: 0,
+        }
+    }
+
+    /// Looks at the bounds when `text` has grown enough.
+    #[inline(always)]
+    pub(crate) fn check(&mut self, cx: &mut Cx<'_>, text: &Joined) -> Result<(), Throw> {
+        if text.len() < self.next {
+            return Ok(());
+        }
+        self.look(cx, text)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn look(&mut self, cx: &mut Cx<'_>, text: &Joined) -> Result<(), Throw> {
+        let len = text.len();
+        if len > super::string::MAX_STRING {
+            return Err(error::string_too_long(cx));
+        }
+        let bytes = text.bytes();
+        if bytes > self.held {
+            cx.heap
+                .hold(bytes - self.held)
+                .map_err(|error| error::heap_error(cx, error))?;
+            self.held = bytes;
+        }
+        self.next = (len + (len / 8).max(Self::STEP)).min(super::string::MAX_STRING + 1);
+        Ok(())
+    }
+
+    /// The string of the complete `text`, which counts to the cap as a
+    /// string from here on.
+    pub(crate) fn finish(self, cx: &mut Cx<'_>, text: Joined) -> Result<Value, Throw> {
+        let held = cx.heap.held().saturating_sub(self.held);
+        cx.heap.release_to(held);
+        text.finish(cx)
+    }
+}
 
 pub(crate) enum Joined {
     Bytes(Vec<u8>),
@@ -24,6 +147,13 @@ impl Joined {
         match self {
             Joined::Bytes(bytes) => bytes.len(),
             Joined::Units(units) => units.len(),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Joined::Bytes(bytes) => bytes.len(),
+            Joined::Units(units) => units.len() * 2,
         }
     }
 
@@ -63,15 +193,21 @@ impl Joined {
     }
 
     /// Drops the units past `len`; a widened builder left with no unit past
-    /// `0xFF` is narrowed again, so it stays canonical.
-    pub(crate) fn truncate(&mut self, len: usize) {
+    /// `0xFF` is narrowed again, so it stays canonical. Returns the units it
+    /// read for that.
+    pub(crate) fn truncate(&mut self, len: usize) -> usize {
         match self {
-            Joined::Bytes(bytes) => bytes.truncate(len),
+            Joined::Bytes(bytes) => {
+                bytes.truncate(len);
+                0
+            }
             Joined::Units(units) => {
                 units.truncate(len);
-                if units.iter().all(|&unit| unit <= 0xFF) {
-                    *self = Joined::Bytes(units.iter().map(|&unit| unit as u8).collect());
+                if let Some(wide) = units.iter().position(|&unit| unit > 0xFF) {
+                    return wide;
                 }
+                *self = Joined::Bytes(units.iter().map(|&unit| unit as u8).collect());
+                len
             }
         }
     }

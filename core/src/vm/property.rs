@@ -1348,6 +1348,7 @@ fn level_keys(cx: &mut Cx<'_>, object: ObjectId) -> Result<Vec<(PropertyKey, boo
     let mut keys = Vec::new();
     if cx.heap.object_kind(object).is_exotic() {
         for key in super::object::own_property_keys(cx, object)? {
+            super::error::step(cx)?;
             if matches!(key.kind(), KeyKind::Symbol(_)) {
                 continue;
             }

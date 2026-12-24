@@ -206,6 +206,7 @@ pub(super) fn is_prototype_of(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, 
     };
     let object = this_object(cx, &site)?;
     loop {
+        error::step(cx)?;
         match internal::get_prototype_of(cx, current)?.as_object() {
             None => return Ok(Value::FALSE),
             Some(next) if next == object => return Ok(Value::TRUE),
@@ -285,6 +286,7 @@ fn lookup_accessor_half(cx: &mut Cx<'_>, site: CallSite, setter: bool) -> Result
     let key = ops::to_property_key(cx, key)?;
     root(cx, key.to_value());
     loop {
+        error::step(cx)?;
         if let Some(descriptor) = internal::get_own_property(cx, object, key)? {
             if descriptor.is_accessor() {
                 let half = if setter {
@@ -362,6 +364,7 @@ fn define_properties_from(
     // and converted before any is defined.
     let mut descriptors = Vec::new();
     for key in internal::own_property_keys(cx, properties)? {
+        error::step(cx)?;
         root(cx, key.to_value());
         let Some(own) = internal::get_own_property(cx, properties, key)? else {
             continue;
@@ -422,6 +425,7 @@ fn enumerable_own(cx: &mut Cx<'_>, site: CallSite, kind: Enumerate) -> Result<Va
     root(cx, Value::object(object));
     let mut list = Vec::new();
     for key in internal::own_property_keys(cx, object)? {
+        error::step(cx)?;
         if matches!(key.kind(), KeyKind::Symbol(_)) {
             continue;
         }
@@ -589,6 +593,7 @@ pub(super) fn get_own_property_descriptors(
     let result = super::new_plain(cx, 4)?;
     root(cx, Value::object(result));
     for key in internal::own_property_keys(cx, object)? {
+        error::step(cx)?;
         if let Some(descriptor) = internal::get_own_property(cx, object, key)? {
             let descriptor = internal::from_property_descriptor(cx, &descriptor)?;
             internal::create_data_property_or_throw(cx, result, key, descriptor)?;
@@ -603,6 +608,7 @@ fn own_keys_of(cx: &mut Cx<'_>, site: CallSite, symbols: bool) -> Result<Value, 
     root(cx, Value::object(object));
     let mut list = Vec::new();
     for key in internal::own_property_keys(cx, object)? {
+        error::step(cx)?;
         let is_symbol = matches!(key.kind(), KeyKind::Symbol(_));
         if is_symbol != symbols {
             continue;

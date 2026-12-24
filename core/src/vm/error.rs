@@ -754,7 +754,6 @@ fn poll_sampled(
     use core::sync::atomic::Ordering;
     // With a sampler the loop polls at every call and back-edge, so a sample lands at the first one after the flag is
     // set; the interrupt checks below still run every INTERRUPT_INTERVAL of them.
-    let sampling = cx.host.sampler.is_some();
     if let Some(sampler) = cx.host.sampler.as_mut() {
         cx.heap.vm.poll = 1;
         let take =
@@ -774,11 +773,18 @@ fn poll_sampled(
             return Ok(());
         }
     }
+    ask_interrupt(cx)
+}
+
+/// Asks the embedder's flag and hook, and starts the countdown to the next
+/// poll: every call and back-edge polls while a sampler runs.
+fn ask_interrupt(cx: &mut Cx<'_>) -> Result<(), Throw> {
+    use core::sync::atomic::Ordering;
     let pending = cx.heap.vm.interrupted
         || cx.host.interrupt.load(Ordering::Relaxed)
         || cx.host.hooks.interrupt();
     if !pending {
-        cx.heap.vm.poll = if sampling {
+        cx.heap.vm.poll = if cx.host.sampler.is_some() {
             1
         } else {
             super::INTERRUPT_INTERVAL
@@ -786,6 +792,68 @@ fn poll_sampled(
         return Ok(());
     }
     Err(interrupt(cx))
+}
+
+/// One step of a built-in's loop, which has no back-edge of its own: it
+/// counts to the same poll as the calls and back-edges of the bytecode, so a
+/// built-in that walks a long list, or an iterator with no end, stops at an
+/// interrupt as a loop in JavaScript does.
+#[inline(always)]
+pub(crate) fn step(cx: &mut Cx<'_>) -> Result<(), Throw> {
+    steps(cx, 1)
+}
+
+/// The [`step`] of a native called from Rust. While an interrupt unwinds the
+/// host still calls one, such as the `toString` of the error it was given:
+/// that call goes on, and only the loops inside it ask again.
+#[inline(always)]
+pub(crate) fn step_into_native(cx: &mut Cx<'_>) -> Result<(), Throw> {
+    let poll = &mut cx.heap.vm.poll;
+    if *poll > 1 {
+        *poll -= 1;
+        return Ok(());
+    }
+    if cx.heap.vm.interrupted {
+        return Ok(());
+    }
+    poll_native(cx, 1)
+}
+
+/// The characters, elements or digits a built-in copies, compares or
+/// searches in bulk for one [`step`].
+const BULK: usize = 64;
+
+/// The steps of `units` characters, elements or digits handled in one go:
+/// none for a short text, so an ordinary call pays a shift and a compare.
+#[inline(always)]
+pub(crate) fn work(cx: &mut Cx<'_>, units: usize) -> Result<(), Throw> {
+    steps(cx, u32::try_from(units / BULK).unwrap_or(u32::MAX))
+}
+
+#[inline(always)]
+fn steps(cx: &mut Cx<'_>, count: u32) -> Result<(), Throw> {
+    let poll = &mut cx.heap.vm.poll;
+    if *poll > count {
+        *poll -= count;
+        return Ok(());
+    }
+    poll_native(cx, count)
+}
+
+/// The poll of `count` steps that end the countdown. A sampler counts where
+/// JavaScript runs, so under one the steps only bring its next look at the
+/// interrupt nearer.
+#[cold]
+#[inline(never)]
+fn poll_native(cx: &mut Cx<'_>, count: u32) -> Result<(), Throw> {
+    if let Some(sampler) = cx.host.sampler.as_mut() {
+        if sampler.until_check > count && !cx.heap.vm.interrupted {
+            sampler.until_check -= count;
+            return Ok(());
+        }
+        sampler.until_check = super::INTERRUPT_INTERVAL;
+    }
+    ask_interrupt(cx)
 }
 
 /// The uncatchable throw of an interrupt that a poll found (the loop's,

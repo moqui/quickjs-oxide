@@ -3,6 +3,7 @@
 
 use alloc::vec::Vec;
 
+use super::joined::within_bounds;
 use super::{Native, methods, string_units, to_string_id};
 use crate::heap::HeapError;
 use crate::value::Value;
@@ -51,6 +52,7 @@ impl UriCodecError {
 fn argument_units(cx: &mut Cx<'_>, site: &CallSite) -> Result<Vec<u16>, Throw> {
     let value = site.arg(cx, 0);
     let string = to_string_id(cx, value)?;
+    error::work(cx, cx.heap.string_len(string))?;
     Ok(cx.heap.string(string).repr().units().collect())
 }
 
@@ -73,18 +75,29 @@ pub(super) fn decode_uri_component(cx: &mut Cx<'_>, site: CallSite) -> Result<Va
 
 pub(super) fn encode_uri(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let units = argument_units(cx, &site)?;
-    finish(cx, encode(&units, false))
+    let result = within_bounds(cx, |most| encode(&units, false, most))?;
+    finish(cx, result)
 }
 
 pub(super) fn encode_uri_component(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let units = argument_units(cx, &site)?;
-    finish(cx, encode(&units, true))
+    let result = within_bounds(cx, |most| encode(&units, true, most))?;
+    finish(cx, result)
 }
 
 pub(super) fn escape(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let units = argument_units(cx, &site)?;
+    let output = within_bounds(cx, |most| escape_units(&units, most))?;
+    string_units(cx, &output)
+}
+
+/// `escape` of `units`, or `None` when it is longer than `most` units.
+fn escape_units(units: &[u16], most: usize) -> Option<Vec<u16>> {
     let mut output = Vec::with_capacity(units.len());
-    for unit in units {
+    for &unit in units {
+        if output.len() > most {
+            return None;
+        }
         if is_legacy_unescaped(unit) {
             output.push(unit);
         } else if unit <= 0xff {
@@ -98,7 +111,7 @@ pub(super) fn escape(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
             }
         }
     }
-    string_units(cx, &output)
+    Some(output)
 }
 
 pub(super) fn unescape(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
@@ -176,11 +189,15 @@ fn decode(units: &[u16], component: bool) -> Result<Vec<u16>, UriCodecError> {
     Ok(output)
 }
 
-/// `encodeURI` (`component == false`) or `encodeURIComponent`.
-fn encode(units: &[u16], component: bool) -> Result<Vec<u16>, UriCodecError> {
+/// `encodeURI` (`component == false`) or `encodeURIComponent`; `None` when
+/// the text is longer than `most` units.
+fn encode(units: &[u16], component: bool, most: usize) -> Option<Result<Vec<u16>, UriCodecError>> {
     let mut output = Vec::with_capacity(units.len());
     let mut index = 0;
     while index < units.len() {
+        if output.len() > most {
+            return None;
+        }
         let first = units[index];
         index += 1;
         if is_uri_unescaped(first, component) {
@@ -188,14 +205,14 @@ fn encode(units: &[u16], component: bool) -> Result<Vec<u16>, UriCodecError> {
             continue;
         }
         let code_point = if is_low_surrogate(first) {
-            return Err(UriCodecError::InvalidCharacter);
+            return Some(Err(UriCodecError::InvalidCharacter));
         } else if is_high_surrogate(first) {
             let Some(&second) = units.get(index) else {
-                return Err(UriCodecError::ExpectingSurrogatePair);
+                return Some(Err(UriCodecError::ExpectingSurrogatePair));
             };
             index += 1;
             if !is_low_surrogate(second) {
-                return Err(UriCodecError::ExpectingSurrogatePair);
+                return Some(Err(UriCodecError::ExpectingSurrogatePair));
             }
             0x1_0000 + ((u32::from(first) - 0xd800) << 10) + (u32::from(second) - 0xdc00)
         } else {
@@ -203,7 +220,7 @@ fn encode(units: &[u16], component: bool) -> Result<Vec<u16>, UriCodecError> {
         };
         push_utf8_percent_encoding(&mut output, code_point);
     }
-    Ok(output)
+    Some(Ok(output))
 }
 
 fn decode_percent_byte(units: &[u16], index: usize) -> Result<u8, UriCodecError> {

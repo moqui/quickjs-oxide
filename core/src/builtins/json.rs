@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::joined::Joined;
+use super::joined::{Growth, Joined, building};
 use super::{Native, define, methods, to_string_tag};
 use crate::ErrorKind;
 use crate::PropertyKey;
@@ -22,7 +22,7 @@ use crate::heap::string::StringRepr;
 use crate::heap::{Heap, HeapError};
 use crate::runtime::{Intrinsic, Names};
 use crate::shape::PropertyFlags;
-use crate::value::{Kind, ObjectId, ShapeId, Value};
+use crate::value::{Kind, ObjectId, ShapeId, StringId, Value};
 use crate::vm::native::CallSite;
 use crate::vm::object as internal;
 use crate::vm::{Cx, Throw, error, number, ops, property};
@@ -264,6 +264,7 @@ impl<'a> Parser<'a> {
         if depth > MAX_DEPTH {
             return self.syntax("stack overflow");
         }
+        error::step(cx)?;
         let value = match unit {
             0x7b | 0x5b => {
                 if !cx.heap.vm.enter_native() {
@@ -740,6 +741,7 @@ fn position_skipping(units: &[u16], at: usize, no_column: &[u32]) -> (u32, u32) 
 pub(super) fn parse(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let text = site.arg(cx, 0);
     let text = ops::to_string(cx, text)?;
+    error::work(cx, cx.heap.string_len(text.as_string().unwrap()))?;
     let units = ops::units(cx.heap, text.as_string().unwrap());
     let reviver = site.arg(cx, 1);
     let revive = ops::is_callable(cx.heap, reviver);
@@ -829,6 +831,7 @@ impl Reviving<'_> {
                 let length = internal::length_of_array_like(cx, object)?;
                 let mut index = 0u64;
                 while index < length {
+                    error::step(cx)?;
                     let key = internal::number_key(cx, index as f64)?;
                     let child = match record {
                         Some(Record::Array { elements, .. }) => elements.get(index as usize),
@@ -840,6 +843,9 @@ impl Reviving<'_> {
             } else {
                 let keys = internal::enumerable_own_keys(cx, object)?;
                 for key in keys {
+                    if let Some(Record::Object { entries, .. }) = record {
+                        error::work(cx, entries.len())?;
+                    }
                     let child = record.and_then(|record| record.entry(key));
                     self.revise(cx, object, key, child)?;
                 }
@@ -939,6 +945,7 @@ struct Serializer {
     /// The containers being serialized, for the cycle check.
     stack: FxHashSet<ObjectId>,
     out: Joined,
+    growth: Growth,
     /// Each ordinary shape's members ([`Plan`]), decided once per call, or
     /// `None` for a shape the per-key walk takes. A collection may reissue a
     /// shape id, so the plans are dropped when the collection count moves.
@@ -967,8 +974,10 @@ struct PlanMember {
 enum Members {
     /// An array's length.
     Array(u64),
-    /// An object's keys, from the property list or `EnumerableOwnProperties`.
+    /// An object's keys, from `EnumerableOwnProperties`.
     Keys(Vec<PropertyKey>),
+    /// An object's members by the property list, of this length.
+    Listed(usize),
     /// An ordinary object's members by its shape's plan; read from their
     /// slots while the object still has `ShapeId`, else by `Get`.
     Plan(Rc<Plan>, ShapeId),
@@ -1004,6 +1013,10 @@ struct Level {
 
 /// `JSON.stringify(value, replacer, space)`.
 pub(super) fn stringify(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
+    building(cx, |cx| stringify_growing(cx, site))
+}
+
+fn stringify_growing(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let value = site.arg(cx, 0);
     let replacer = site.arg(cx, 1);
     let mut serializer = Serializer {
@@ -1013,6 +1026,7 @@ pub(super) fn stringify(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
         indent: Vec::new(),
         stack: Default::default(),
         out: Joined::with_capacity(0),
+        growth: Growth::new(),
         plans: Default::default(),
         plans_collections: cx.heap.gc().stats.collections,
     };
@@ -1034,15 +1048,17 @@ pub(super) fn stringify(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
     if !serializer.property(cx, wrapper, empty)? {
         return Ok(Value::UNDEFINED);
     }
-    serializer.out.finish(cx)
+    serializer.growth.finish(cx, serializer.out)
 }
 
 /// The keys a replacer array selects, deduplicated, in order.
 fn property_list(cx: &mut Cx<'_>, replacer: ObjectId) -> Result<Vec<PropertyKey>, Throw> {
     let length = internal::length_of_array_like(cx, replacer)?;
     let mut keys = Vec::new();
+    let mut seen = FxHashSet::default();
     let mut index = 0u64;
     while index < length {
+        error::step(cx)?;
         let key = internal::number_key(cx, index as f64)?;
         let value = internal::get(cx, replacer, key, Value::object(replacer))?;
         index += 1;
@@ -1064,7 +1080,7 @@ fn property_list(cx: &mut Cx<'_>, replacer: ObjectId) -> Result<Vec<PropertyKey>
             .heap
             .property_key_units(&units)
             .map_err(|error| error::heap_error(cx, error))?;
-        if !keys.contains(&key) {
+        if seen.insert(key) {
             // Rooted until the native returns, for the whole serialization.
             if let Some(key) = key.heap_value() {
                 cx.heap.roots().push(key);
@@ -1130,6 +1146,10 @@ impl Serializer {
             }
         }
         while let Some(level) = levels.last_mut() {
+            // A member is a step of the interrupt's countdown, and the text
+            // so far is held to its bounds before the next one.
+            error::step(cx)?;
+            self.growth.check(cx, &self.out)?;
             let object = level.object;
             let next = level.next;
             // The member's key, its value when read in place, and its
@@ -1143,6 +1163,10 @@ impl Serializer {
                     (MemberKey::Index(next), value, None)
                 }
                 Members::Keys(keys) if (next as usize) < keys.len() => {
+                    (MemberKey::Key(keys[next as usize]), None, None)
+                }
+                Members::Listed(count) if (next as usize) < *count => {
+                    let keys = self.keys.as_ref().expect("a property list");
                     (MemberKey::Key(keys[next as usize]), None, None)
                 }
                 Members::Plan(plan, shape) if (next as usize) < plan.members.len() => {
@@ -1200,7 +1224,9 @@ impl Serializer {
                         if serialized {
                             level.any = true;
                         } else {
-                            self.out.truncate(rollback);
+                            let taken_back = self.out.len() - rollback;
+                            let read = self.out.truncate(rollback);
+                            error::work(cx, taken_back + read)?;
                         }
                     } else if !serialized {
                         self.out.push_bytes(b"null");
@@ -1276,6 +1302,9 @@ impl Serializer {
             } else {
                 b"false"
             }),
+            Kind::String if cx.heap.string_len(value.as_string().unwrap()) > Growth::STEP => {
+                self.quote_long(cx, value.as_string().unwrap())?;
+            }
             Kind::String => quote_string(&mut self.out, cx.heap, value),
             Kind::Int32 => self
                 .out
@@ -1307,6 +1336,36 @@ impl Serializer {
         Ok(Prepared::Done(true))
     }
 
+    /// [`quote_string`] of a long string, whose text may be six times as
+    /// long: in parts of [`Growth::STEP`] units, checked after each.
+    #[cold]
+    fn quote_long(&mut self, cx: &mut Cx<'_>, string: StringId) -> Result<(), Throw> {
+        let length = cx.heap.string_len(string);
+        self.out.push_byte(b'"');
+        let mut start = 0;
+        while start < length {
+            let mut end = (start + Growth::STEP).min(length);
+            match cx.heap.string(string).repr() {
+                StringRepr::OneByte(bytes) => escape_bytes(&mut self.out, &bytes[start..end]),
+                StringRepr::TwoByte(units) => {
+                    // The halves of a surrogate pair stay in one part.
+                    if end < length
+                        && (0xd800..=0xdbff).contains(&units[end - 1])
+                        && (0xdc00..=0xdfff).contains(&units[end])
+                    {
+                        end -= 1;
+                    }
+                    escape_units(&mut self.out, &units[start..end]);
+                }
+            }
+            start = end;
+            error::work(cx, Growth::STEP)?;
+            self.growth.check(cx, &self.out)?;
+        }
+        self.out.push_byte(b'"');
+        Ok(())
+    }
+
     /// Starts writing a container: its opening bracket, keys or length.
     fn open(
         &mut self,
@@ -1321,7 +1380,7 @@ impl Serializer {
         let members = if is_array {
             Members::Array(internal::length_of_array_like(cx, object)?)
         } else if let Some(keys) = &self.keys {
-            Members::Keys(keys.clone())
+            Members::Listed(keys.len())
         } else if let Some((plan, shape)) = self.plan(cx, object) {
             Members::Plan(plan, shape)
         } else {
@@ -1457,10 +1516,23 @@ fn quote_string(out: &mut Joined, heap: &Heap, value: Value) {
     }
 }
 
-/// `QuoteJSONString` of Latin-1 text: the runs with nothing to escape are
-/// copied whole.
+/// `QuoteJSONString` of Latin-1 text.
 fn quote_bytes(out: &mut Joined, bytes: &[u8]) {
     out.push_byte(b'"');
+    escape_bytes(out, bytes);
+    out.push_byte(b'"');
+}
+
+/// `QuoteJSONString` of UTF-16 text.
+fn quote_units(out: &mut Joined, units: &[u16]) {
+    out.push_byte(b'"');
+    escape_units(out, units);
+    out.push_byte(b'"');
+}
+
+/// The Latin-1 text inside the quotes: the runs with nothing to escape are
+/// copied whole.
+fn escape_bytes(out: &mut Joined, bytes: &[u8]) {
     let mut start = 0;
     for (index, &byte) in bytes.iter().enumerate() {
         if byte >= 0x20 && byte != b'"' && byte != b'\\' {
@@ -1471,13 +1543,11 @@ fn quote_bytes(out: &mut Joined, bytes: &[u8]) {
         start = index + 1;
     }
     out.push_bytes(&bytes[start..]);
-    out.push_byte(b'"');
 }
 
-/// `QuoteJSONString` of UTF-16 text: lone surrogates and control characters
+/// The UTF-16 text inside the quotes: lone surrogates and control characters
 /// escaped.
-fn quote_units(out: &mut Joined, units: &[u16]) {
-    out.push_byte(b'"');
+fn escape_units(out: &mut Joined, units: &[u16]) {
     let (mut start, mut index) = (0, 0);
     while index < units.len() {
         let unit = units[index];
@@ -1502,7 +1572,6 @@ fn quote_units(out: &mut Joined, units: &[u16]) {
         index += 1;
     }
     out.push_units(&units[start..]);
-    out.push_byte(b'"');
 }
 
 /// The escape of one unit `QuoteJSONString` does not copy.

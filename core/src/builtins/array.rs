@@ -11,10 +11,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use super::joined::Joined;
+use super::joined::{Growth, Joined, building};
 use super::{
-    Native, accessor, install_constructor, link_constructor, methods, plain_object, string_units,
-    this_object,
+    Native, accessor, install_constructor, link_constructor, methods, plain_object, this_object,
 };
 use crate::heap::HeapError;
 use crate::heap::atom::PropertyKey;
@@ -168,12 +167,18 @@ fn plain_writable(cx: &Cx<'_>, object: ObjectId) -> bool {
     }
 }
 
+// Every loop below runs through these, up to the length an object declares:
+// each read, each write and each hole is a step to the next interrupt poll
+// ([`error::step`]); a present element's read follows its `has_at`.
+
 fn key_at(cx: &mut Cx<'_>, index: u64) -> Result<PropertyKey, Throw> {
+    error::step(cx)?;
     internal::number_key(cx, index as f64)
 }
 
 /// `Get(O, ToString(index))`.
 fn get_at(cx: &mut Cx<'_>, object: ObjectId, index: u64) -> Result<Value, Throw> {
+    error::step(cx)?;
     if index < u64::from(u32::MAX) {
         let value = cx.heap.get_element(object, index as u32);
         if !value.is_empty() {
@@ -194,6 +199,7 @@ fn has_at(cx: &mut Cx<'_>, object: ObjectId, index: u64) -> Result<bool, Throw> 
             return Ok(true);
         }
         if plain(cx, object) {
+            error::step(cx)?;
             return Ok(false);
         }
     }
@@ -208,6 +214,7 @@ fn set_at(cx: &mut Cx<'_>, object: ObjectId, index: u64, value: Value) -> Result
         && (index as u32) < cx.heap.array_length(object)
         && !cx.heap.get_element(object, index as u32).is_empty()
     {
+        error::step(cx)?;
         return cx
             .heap
             .set_element(object, index as u32, value)
@@ -513,6 +520,7 @@ pub(super) fn shift(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
         let length = length as u32;
         let elements = cx.heap.header(object).elements();
         let count = length.min(elements.len) as usize;
+        error::work(cx, count)?;
         let slice = cx.heap.values.slice_mut(elements);
         slice.copy_within(1..count, 0);
         if count > 0 {
@@ -570,6 +578,7 @@ pub(super) fn reverse(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
         let elements = cx.heap.header(object).elements();
         let count = (length as u32).min(elements.len) as usize;
         if count as u64 == length {
+            error::work(cx, count)?;
             cx.heap.values.slice_mut(elements)[..count].reverse();
             return Ok(Value::object(object));
         }
@@ -759,8 +768,9 @@ pub(crate) fn join_with(
     if !cx.heap.vm.enter_native() {
         return Err(error::stack_overflow(cx));
     }
-    let result = (|| {
+    let result = building(cx, |cx| {
         let mut joined = Joined::with_capacity(0);
+        let mut growth = Growth::new();
         for index in 0..length {
             if index > 0 {
                 joined.push_units(separator);
@@ -781,12 +791,10 @@ pub(crate) fn join_with(
                     joined.push_string(cx, text.as_string().unwrap());
                 }
             }
-            if joined.len() > super::string::MAX_STRING {
-                return Err(error::string_too_long(cx));
-            }
+            growth.check(cx, &joined)?;
         }
-        joined.finish(cx)
-    })();
+        growth.finish(cx, joined)
+    });
     cx.heap.vm.leave_native();
     result
 }
@@ -817,15 +825,17 @@ pub(super) fn to_locale_string(cx: &mut Cx<'_>, site: CallSite) -> Result<Value,
     if !cx.heap.vm.enter_native() {
         return Err(error::stack_overflow(cx));
     }
-    let result = (|| {
-        let mut joined: Vec<u16> = Vec::new();
+    let result = building(cx, |cx| {
+        let mut joined = Joined::with_capacity(0);
+        let mut growth = Growth::new();
         let key = cx
             .heap
             .property_key("toLocaleString")
             .map_err(|error| error::heap_error(cx, error))?;
         for index in 0..length {
+            growth.check(cx, &joined)?;
             if index > 0 {
-                joined.push(u16::from(b','));
+                joined.push_byte(b',');
             }
             let value = get_at(cx, object, index)?;
             if value.is_undefined() || value.is_null() {
@@ -834,10 +844,10 @@ pub(super) fn to_locale_string(cx: &mut Cx<'_>, site: CallSite) -> Result<Value,
             root(cx, value);
             let text = internal::invoke(cx, value, key, &[])?;
             let text = super::to_string_id(cx, text)?;
-            joined.extend(cx.heap.string(text).repr().units());
+            joined.push_string(cx, text);
         }
-        string_units(cx, &joined)
-    })();
+        growth.finish(cx, joined)
+    });
     cx.heap.vm.leave_native();
     result
 }
@@ -853,6 +863,7 @@ pub(super) fn slice(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
         // Room for what the source holds; what is past it is holes.
         let held = u64::from(cx.heap.header(object).elements().len).min(end);
         let held = held.saturating_sub(start) as u32;
+        error::work(cx, held as usize)?;
         let prototype = cx.realm.intrinsic(Intrinsic::ArrayPrototype);
         let result = cx
             .heap
@@ -1369,8 +1380,12 @@ fn compare_slots(
             }
         }
         let (x, y) = (slots[a].text.unwrap(), slots[b].text.unwrap());
-        let x = cx.heap.string(x.as_string().unwrap()).repr().units();
-        let y = cx.heap.string(y.as_string().unwrap()).repr().units();
+        let (x, y) = (x.as_string().unwrap(), y.as_string().unwrap());
+        error::step(cx)?;
+        let shared = cx.heap.string_len(x).min(cx.heap.string_len(y));
+        error::work(cx, shared)?;
+        let x = cx.heap.string(x).repr().units();
+        let y = cx.heap.string(y).repr().units();
         Ok(match x.cmp(y) {
             Ordering::Less => -1,
             Ordering::Equal => 0,
