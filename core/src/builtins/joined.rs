@@ -10,6 +10,11 @@ use crate::vm::error;
 use crate::vm::{Cx, Throw};
 use alloc::vec::Vec;
 
+/// Every look at the cap may collect, so a caller roots what it uses
+/// afterwards first. The stress mode looks each time, not only at the sizes
+/// below, and so checks every caller.
+const STRESS: bool = cfg!(feature = "gc-stress");
+
 /// Runs `build`, which counts its texts to the heap cap as they grow
 /// ([`Growth`]); however it ends, they count no longer.
 pub(crate) fn building<T>(
@@ -28,18 +33,22 @@ pub(crate) fn building<T>(
 #[inline]
 pub(crate) fn list_entry(cx: &mut Cx<'_>, index: usize, bytes: usize) -> Result<(), Throw> {
     const ENTRIES: usize = 1024;
-    if index % ENTRIES != ENTRIES - 1 {
+    let entries = if STRESS {
+        1
+    } else if index % ENTRIES == ENTRIES - 1 {
+        ENTRIES
+    } else {
         return Ok(());
-    }
+    };
     cx.heap
-        .hold(ENTRIES * bytes)
+        .hold(entries * bytes)
         .map_err(|error| error::heap_error(cx, error))
 }
 
 /// Fails when a text of `bytes`, about to be built in one go, does not fit
 /// under the heap cap.
 pub(crate) fn fits(cx: &mut Cx<'_>, bytes: usize) -> Result<(), Throw> {
-    if bytes < Growth::STEP {
+    if bytes < Growth::STEP && !STRESS {
         return Ok(());
     }
     building(cx, |cx| {
@@ -58,6 +67,9 @@ pub(crate) fn within_bounds<T>(
 ) -> Result<T, Throw> {
     const LIMIT: usize = super::string::MAX_STRING;
     let units = |cx: &Cx<'_>| (cx.heap.room_to_hold() / 2).min(LIMIT);
+    if STRESS {
+        fits(cx, 0)?;
+    }
     let mut most = units(cx);
     let mut built = build(most);
     if built.is_none() && most < LIMIT {
@@ -99,7 +111,7 @@ impl Growth {
     /// Looks at the bounds when `text` has grown enough.
     #[inline(always)]
     pub(crate) fn check(&mut self, cx: &mut Cx<'_>, text: &Joined) -> Result<(), Throw> {
-        if text.len() < self.next {
+        if text.len() < self.next && !STRESS {
             return Ok(());
         }
         self.look(cx, text)

@@ -476,6 +476,11 @@ impl Heap {
     /// enough. The caller gives the bytes back with [`Heap::release_to`].
     pub(crate) fn hold(&mut self, bytes: usize) -> Result<(), HeapError> {
         self.gc.held = self.gc.held.saturating_add(bytes);
+        // A safepoint like an allocation: what the caller uses afterwards is rooted.
+        #[cfg(feature = "gc-stress")]
+        if self.gc.stress_tick() {
+            self.collect();
+        }
         let max = self.gc.limits.max_bytes;
         if max == usize::MAX {
             return Ok(());

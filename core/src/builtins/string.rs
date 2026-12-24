@@ -973,9 +973,9 @@ fn split_parts(
         };
         error::step(cx)?;
         let part = substring_value(cx, string, start, end.unwrap_or(length))?;
+        root(cx, part);
         // The value here and on the root stack.
         list_entry(cx, values.len(), 2 * size_of::<Value>())?;
-        root(cx, part);
         values.push(part);
         let Some(end) = end else { break };
         start = end + width;
