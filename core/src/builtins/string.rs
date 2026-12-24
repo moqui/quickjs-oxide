@@ -345,28 +345,58 @@ pub(super) fn code_point_at(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Th
 
 /// The first index from `from` at which `needle` occurs in `haystack`.
 pub(crate) fn find<T: PartialEq>(haystack: &[T], needle: &[T], from: usize) -> Option<usize> {
-    if needle.is_empty() {
+    let Some((first, rest)) = needle.split_first() else {
         return (from <= haystack.len()).then_some(from);
+    };
+    let last = haystack.len().checked_sub(needle.len())?;
+    let places = haystack.get(from..=last)?;
+    if rest.is_empty() {
+        return Some(from + places.iter().position(|unit| unit == first)?);
     }
-    if needle.len() > haystack.len() {
-        return None;
-    }
-    (from..=haystack.len() - needle.len()).find(|&at| haystack[at..at + needle.len()] == *needle)
+    (from..=last).find(|&at| haystack[at] == *first && haystack[at + 1..at + needle.len()] == *rest)
 }
 
 /// The most places a search looks at in one go, before it asks for the
 /// interrupt.
 const SEARCH: usize = 1 << 16;
 
-/// The places [`find_string`] looks at in one go for a `needle` this long:
-/// fewer for a long one, which each place may compare nearly whole.
+/// The longest needle whose search looks at as many places in one go: a
+/// longer one, which each place may compare nearly whole, at fewer.
+const SHORT_NEEDLE: usize = (1 << 24) / SEARCH;
+
+/// The places [`find_string`] looks at in one go for a `needle` this long.
 fn places(needle: usize) -> usize {
-    ((1 << 24) / needle.max(1)).clamp(1, SEARCH)
+    if needle <= SHORT_NEEDLE {
+        return SEARCH;
+    }
+    ((1 << 24) / needle).max(1)
 }
 
 /// [`find`] of the string `needle` in the string `haystack`, read where they
 /// lie: two one-byte strings compare as bytes, with no copy of either.
 fn find_string(
+    cx: &mut Cx<'_>,
+    haystack: StringId,
+    needle: StringId,
+    from: usize,
+) -> Result<Option<usize>, Throw> {
+    let (text, part) = (
+        cx.heap.string(haystack).repr(),
+        cx.heap.string(needle).repr(),
+    );
+    let length = text.len();
+    if length <= SEARCH && part.len() <= SHORT_NEEDLE {
+        let found = find_within(text, part, from, length);
+        error::work(cx, found.unwrap_or(length).saturating_sub(from))?;
+        return Ok(found);
+    }
+    find_in_parts(cx, haystack, needle, from)
+}
+
+/// [`find_string`] in a text or for a needle that is long: in parts, each
+/// counted to the interrupt poll.
+#[inline(never)]
+fn find_in_parts(
     cx: &mut Cx<'_>,
     haystack: StringId,
     needle: StringId,
@@ -380,7 +410,11 @@ fn find_string(
     while from + needle_len <= length {
         // As far as the last place of this part reaches.
         let end = (from + places(needle_len) - 1 + needle_len).min(length);
-        let found = find_within(cx, haystack, needle, from, end);
+        let (text, part) = (
+            cx.heap.string(haystack).repr(),
+            cx.heap.string(needle).repr(),
+        );
+        let found = find_within(text, part, from, end);
         if let Some(at) = found {
             error::work(cx, at - from)?;
             return Ok(found);
@@ -391,18 +425,14 @@ fn find_string(
     Ok(None)
 }
 
-/// [`find_string`] in `haystack[..end]`.
+/// [`find`] in `haystack[..end]`.
 fn find_within(
-    cx: &Cx<'_>,
-    haystack: StringId,
-    needle: StringId,
+    haystack: &StringRepr,
+    needle: &StringRepr,
     from: usize,
     end: usize,
 ) -> Option<usize> {
-    match (
-        cx.heap.string(haystack).repr(),
-        cx.heap.string(needle).repr(),
-    ) {
+    match (haystack, needle) {
         (StringRepr::OneByte(haystack), StringRepr::OneByte(needle)) => {
             find(&haystack[..end], needle, from)
         }
@@ -468,12 +498,15 @@ pub(super) fn last_index_of(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Th
     }
     // The places from the last one down, in parts as in `find_string`.
     let mut end = start.min(haystack.len() - needle.len()) + 1;
+    let Some((first, rest)) = needle.split_first() else {
+        return Ok(Value::int32(end as i32 - 1));
+    };
     while end > 0 {
         let part = end.saturating_sub(places(needle.len()))..end;
         end = part.start;
         let found = part
             .rev()
-            .find(|&at| haystack[at..at + needle.len()] == *needle);
+            .find(|&at| haystack[at] == *first && haystack[at + 1..at + needle.len()] == *rest);
         if let Some(at) = found {
             return Ok(Value::int32(at as i32));
         }
@@ -903,6 +936,14 @@ fn normalized(
     string: StringId,
     form: NormalizationForm,
 ) -> Result<CodeUnitBuf, Throw> {
+    if let (NormalizationForm::Nfc, StringRepr::OneByte(bytes)) =
+        (form, cx.heap.string(string).repr())
+    {
+        // Latin-1 text is in this form.
+        let bytes = bytes.to_vec();
+        error::work(cx, bytes.len())?;
+        return Ok(CodeUnitBuf::Latin1(bytes));
+    }
     let text = units(cx, string)?;
     error::work(cx, text.len().saturating_mul(16))?;
     within_bounds(cx, |most| normalize_with_limit(&text[..], form, most).ok())

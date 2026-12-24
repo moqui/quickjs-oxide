@@ -284,29 +284,31 @@ impl Big {
 
     /// The digits in `radix` (2 to 36), as many at a time as one limb holds.
     pub fn to_text(&self, radix: u32) -> String {
-        const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
         if self.is_zero() {
             return "0".into();
         }
         let (chunk, width) = digit_chunk(radix);
         let mut rest = self.limbs.clone();
         // The lowest digit first.
-        let mut text = Vec::new();
+        let mut text = Vec::with_capacity(self.limbs.len() * (width + 1) + 1);
         while !rest.is_empty() {
             let mut remainder = 0u128;
             for limb in rest.iter_mut().rev() {
+                if remainder == 0 {
+                    remainder = u128::from(*limb % chunk);
+                    *limb /= chunk;
+                    continue;
+                }
                 let current = (remainder << 64) | u128::from(*limb);
-                *limb = (current / u128::from(chunk)) as u64;
-                remainder = current % u128::from(chunk);
+                let quotient = current / u128::from(chunk);
+                *limb = quotient as u64;
+                remainder = current - quotient * u128::from(chunk);
             }
             trim(&mut rest);
-            let mut digits = remainder as u64;
-            for _ in 0..width {
-                if digits == 0 && rest.is_empty() {
-                    break;
-                }
-                text.push(DIGITS[(digits % u64::from(radix)) as usize]);
-                digits /= u64::from(radix);
+            let least = if rest.is_empty() { 0 } else { width };
+            match radix {
+                10 => push_digits(&mut text, remainder as u64, 10, least),
+                _ => push_digits(&mut text, remainder as u64, u64::from(radix), least),
             }
         }
         if self.negative {
@@ -751,9 +753,24 @@ fn shr_mag(limbs: &[u64], shift: u64) -> Vec<u64> {
     out
 }
 
+/// Adds the digits of `value`, at `least` as many, with the lowest first.
+#[inline(always)]
+fn push_digits(text: &mut Vec<u8>, value: u64, radix: u64, least: usize) {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let end = text.len() + least;
+    let mut digits = value;
+    while digits != 0 || text.len() < end {
+        text.push(DIGITS[(digits % radix) as usize]);
+        digits /= radix;
+    }
+}
+
 /// The most digits of `radix` one limb holds: their count of values and
 /// their number.
 fn digit_chunk(radix: u32) -> (u64, usize) {
+    if radix == 10 {
+        return (10_u64.pow(19), 19);
+    }
     let radix = u64::from(radix);
     let (mut chunk, mut width) = (radix, 1);
     while let Some(next) = chunk.checked_mul(radix) {

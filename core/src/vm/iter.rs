@@ -127,8 +127,11 @@ pub(crate) fn step(cx: &mut Cx<'_>, iter: &mut Iter) -> Result<Option<Value>, Th
             if *index >= length {
                 return Ok(None);
             }
-            // The other branch polls in the call of `next`.
-            error::step(cx)?;
+            // The other branch polls in the call of `next`; these are a step
+            // for each block of elements.
+            if index.is_multiple_of(4) {
+                error::step(cx)?;
+            }
             let value = cx.heap.get_element(*array, *index);
             let value = if value.is_empty() {
                 let key = object::index_key(cx, *index)?;

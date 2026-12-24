@@ -120,9 +120,16 @@ fn string_eq(heap: &Heap, a: StringId, b: StringId) -> bool {
     a == b || heap.string(a).repr() == heap.string(b).repr()
 }
 
-fn string_cmp(heap: &Heap, a: StringId, b: StringId) -> Ordering {
-    let (a, b) = (&heap.string(a).repr(), &heap.string(b).repr());
-    a.units().cmp(b.units())
+/// The order of two strings. What they share counts to the interrupt poll.
+pub(crate) fn string_cmp(cx: &mut Cx<'_>, a: StringId, b: StringId) -> Result<Ordering, Throw> {
+    let (a, b) = (cx.heap.string(a).repr(), cx.heap.string(b).repr());
+    let order = match (a, b) {
+        (StringRepr::OneByte(a), StringRepr::OneByte(b)) => a.cmp(b),
+        (a, b) => a.units().cmp(b.units()),
+    };
+    let read = a.len().min(b.len());
+    error::work(cx, read)?;
+    Ok(order)
 }
 
 fn alloc_text(cx: &mut Cx<'_>, text: &str) -> Result<Value, Throw> {
@@ -909,8 +916,7 @@ fn less(cx: &mut Cx<'_>, x: Value, y: Value, left_first: bool) -> Result<Option<
         root(cx, px);
         root(cx, py);
         if let (Some(a), Some(b)) = (px.as_string(), py.as_string()) {
-            error::work(cx, cx.heap.string_len(a).min(cx.heap.string_len(b)))?;
-            return Ok(Some(string_cmp(cx.heap, a, b) == Ordering::Less));
+            return Ok(Some(string_cmp(cx, a, b)? == Ordering::Less));
         }
         if px.as_bigint().is_some() && py.as_string().is_some() {
             return Ok(big_of_text(cx, py)?.map(|b| big(cx.heap, px).cmp(&b) == Ordering::Less));
@@ -973,17 +979,27 @@ pub(crate) fn strict_eq(heap: &Heap, x: Value, y: Value) -> bool {
     x == y
 }
 
-/// Counts a [`strict_eq`] to the interrupt poll: two strings of one length
-/// may be read whole.
-#[inline]
-pub(crate) fn eq_work(cx: &mut Cx<'_>, x: Value, y: Value) -> Result<(), Throw> {
-    if let (Some(a), Some(b)) = (x.as_string(), y.as_string()) {
-        let length = cx.heap.string_len(a);
-        if length == cx.heap.string_len(b) {
-            return error::work(cx, length);
-        }
+/// [`strict_eq`], which counts two strings that may be read whole to the
+/// interrupt poll.
+pub(crate) fn strict_eq_counted(cx: &mut Cx<'_>, x: Value, y: Value) -> Result<bool, Throw> {
+    let (Some(a), Some(b)) = (x.as_string(), y.as_string()) else {
+        return Ok(strict_eq(cx.heap, x, y));
+    };
+    if a == b {
+        return Ok(true);
     }
-    Ok(())
+    let (a, b) = (cx.heap.string(a).repr(), cx.heap.string(b).repr());
+    let (equal, read) = (a == b, a.len());
+    error::work(cx, read)?;
+    Ok(equal)
+}
+
+/// [`same_value_zero_heap`], counted as [`strict_eq_counted`].
+pub(crate) fn same_value_zero_counted(cx: &mut Cx<'_>, x: Value, y: Value) -> Result<bool, Throw> {
+    if x.as_string().is_some() {
+        return strict_eq_counted(cx, x, y);
+    }
+    Ok(same_value_zero_heap(cx.heap, x, y))
 }
 
 /// `SameValueZero` over the heap.
@@ -999,8 +1015,7 @@ pub(crate) fn same_value_zero_heap(heap: &Heap, x: Value, y: Value) -> bool {
 pub(crate) fn loose_eq(cx: &mut Cx<'_>, x: Value, y: Value) -> Result<bool, Throw> {
     let (kx, ky) = (class(x), class(y));
     if kx == ky {
-        eq_work(cx, x, y)?;
-        return Ok(kx == Class::Nullish || strict_eq(cx.heap, x, y));
+        return Ok(kx == Class::Nullish || strict_eq_counted(cx, x, y)?);
     }
     use Class as C;
     Ok(match (kx, ky) {

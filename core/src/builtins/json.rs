@@ -1154,7 +1154,7 @@ impl Serializer {
             let next = level.next;
             // The member's key, its value when read in place, and its
             // quoted key from a plan.
-            let (member, value, plan) = match &level.members {
+            let (member, value, quoted) = match &level.members {
                 Members::Array(length) if next < *length => {
                     let value = u32::try_from(next)
                         .map(|index| cx.heap.get_element(object, index))
@@ -1173,7 +1173,7 @@ impl Serializer {
                     let member = &plan.members[next as usize];
                     let value = (cx.heap.shape_of(object) == *shape)
                         .then(|| cx.heap.get_slot(object, member.slot));
-                    (MemberKey::Key(member.key), value, Some(plan.clone()))
+                    (MemberKey::Key(member.key), value, Some(&member.quoted))
                 }
                 _ => {
                     let level = levels.pop().expect("a level");
@@ -1193,8 +1193,8 @@ impl Serializer {
             level.next += 1;
             self.separator();
             if is_object {
-                match &plan {
-                    Some(plan) => self.out.push_joined(&plan.members[next as usize].quoted),
+                match quoted {
+                    Some(quoted) => self.out.push_joined(quoted),
                     None => {
                         let MemberKey::Key(key) = member else {
                             unreachable!("an object member has a key")
@@ -1335,10 +1335,15 @@ impl Serializer {
 
     #[inline]
     fn quote(&mut self, cx: &mut Cx<'_>, string: StringId) -> Result<(), Throw> {
-        if cx.heap.string_len(string) > Growth::STEP {
-            return self.quote_long(cx, string);
+        match cx.heap.string(string).repr() {
+            StringRepr::OneByte(bytes) if bytes.len() <= Growth::STEP => {
+                quote_bytes(&mut self.out, bytes);
+            }
+            StringRepr::TwoByte(units) if units.len() <= Growth::STEP => {
+                quote_units(&mut self.out, units);
+            }
+            _ => return self.quote_long(cx, string),
         }
-        quote_string(&mut self.out, cx.heap, Value::string(string));
         Ok(())
     }
 

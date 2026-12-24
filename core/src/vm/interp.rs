@@ -3517,10 +3517,7 @@ impl Test {
         match self {
             Test::Relation(relation) => ops::relation(cx, relation, x, y),
             Test::Loose => ops::loose_eq(cx, x, y),
-            Test::Strict => {
-                ops::eq_work(cx, x, y)?;
-                Ok(ops::strict_eq(cx.heap, x, y))
-            }
+            Test::Strict => ops::strict_eq_counted(cx, x, y),
         }
     }
 }

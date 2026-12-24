@@ -824,9 +824,12 @@ pub(crate) fn step_into_native(cx: &mut Cx<'_>) -> Result<(), Throw> {
 const BULK: usize = 64;
 
 /// The steps of `units` characters, elements or digits handled in one go:
-/// none for a short text, so an ordinary call pays a shift and a compare.
+/// none for a short text, so an ordinary call pays a compare.
 #[inline(always)]
 pub(crate) fn work(cx: &mut Cx<'_>, units: usize) -> Result<(), Throw> {
+    if units < BULK {
+        return Ok(());
+    }
     steps(cx, u32::try_from(units / BULK).unwrap_or(u32::MAX))
 }
 

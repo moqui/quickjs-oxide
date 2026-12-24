@@ -250,7 +250,7 @@ pub(super) fn escape(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
 
 /// [`escape`] of `text`, or `None` when it is longer than `most` units.
 fn escape_units(text: &[u16], most: usize) -> Option<Vec<u16>> {
-    let mut out = Vec::with_capacity(text.len());
+    let mut out = Vec::with_capacity(text.len() * 2);
     let push_text = |out: &mut Vec<u16>, text: String| out.extend(text.encode_utf16());
     // QuickJS's `js_regexp_escape`, by code point.
     for (index, point) in char::decode_utf16(text.iter().copied()).enumerate() {

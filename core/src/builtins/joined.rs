@@ -65,25 +65,38 @@ pub(crate) fn within_bounds<T>(
     cx: &mut Cx<'_>,
     build: impl Fn(usize) -> Option<T>,
 ) -> Result<T, Throw> {
-    const LIMIT: usize = super::string::MAX_STRING;
-    let units = |cx: &Cx<'_>| (cx.heap.room_to_hold() / 2).min(LIMIT);
     if STRESS {
         fits(cx, 0)?;
     }
-    let mut most = units(cx);
-    let mut built = build(most);
-    if built.is_none() && most < LIMIT {
-        cx.heap.collect();
-        most = units(cx);
-        built = build(most);
+    let most = units_left(cx);
+    match build(most) {
+        Some(built) => Ok(built),
+        None => within_bounds_again(cx, most, build),
     }
-    built.ok_or_else(|| {
-        if most < LIMIT {
-            error::out_of_memory(cx)
-        } else {
-            error::string_too_long(cx)
+}
+
+fn units_left(cx: &Cx<'_>) -> usize {
+    (cx.heap.room_to_hold() / 2).min(super::string::MAX_STRING)
+}
+
+#[cold]
+#[inline(never)]
+fn within_bounds_again<T>(
+    cx: &mut Cx<'_>,
+    most: usize,
+    build: impl Fn(usize) -> Option<T>,
+) -> Result<T, Throw> {
+    if most < super::string::MAX_STRING {
+        cx.heap.collect();
+        let most = units_left(cx);
+        if let Some(built) = build(most) {
+            return Ok(built);
         }
-    })
+        if most < super::string::MAX_STRING {
+            return Err(error::out_of_memory(cx));
+        }
+    }
+    Err(error::string_too_long(cx))
 }
 
 /// The bounds of a [`Joined`] text while it grows: the string length limit

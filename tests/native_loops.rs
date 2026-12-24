@@ -10,7 +10,8 @@ fn holds(context: &Context, source: &str) {
 }
 
 /// Each built-in walks the 5,000 entries made before the interrupt was asked
-/// for, with no loop or call in JavaScript of its own.
+/// for (a search, which counts 64 of them to a step, more), with no loop or
+/// call in JavaScript of its own.
 #[test]
 #[cfg_attr(
     feature = "gc-stress",
@@ -22,6 +23,7 @@ fn a_built_in_that_walks_a_list_stops_at_an_interrupt() {
     context
         .eval(
             "var list = Array.from({ length: 5000 }, (_, i) => i);
+             var long = new Array(200000).fill(0);
              var set = new Set(list);
              var typed = Float64Array.from(list);
              var object = Object.fromEntries(list.map((i) => ['k' + i, i]));
@@ -29,8 +31,9 @@ fn a_built_in_that_walks_a_list_stops_at_an_interrupt() {
         )
         .unwrap();
     for source in [
-        "list.indexOf(-1)",
-        "list.includes(-1)",
+        "long.indexOf(-1)",
+        "long.lastIndexOf(-1)",
+        "long.includes(-1)",
         "list.join()",
         "list.concat(list)",
         "list.toReversed()",
@@ -225,6 +228,85 @@ fn long_and_short_texts_and_lists_give_the_same_results() {
         "sizes.every((n) => { const a = 'ab'.repeat(n * 100), b = 'ab'.repeat(n * 100); \
          return a === b && a == b && !(a < b) && a < b + 'a' && a !== b.slice(1) + 'c' \
          && [a].indexOf(b) === 0 && [a].includes(b) && [a].lastIndexOf(b) === 0; })",
+    ] {
+        holds(&context, source);
+    }
+}
+
+#[test]
+fn arrays_find_store_and_fill_elements_and_holes() {
+    let runtime = Runtime::new();
+    let context = runtime.context();
+    context
+        .eval(
+            r"
+            var many = Array.from({ length: 300 }, (_, i) => i % 100);
+            var holes = [1, , 3, undefined, NaN, -0, 'a', , 'b', 'a'];
+            var alike = { 0: 'x', 1: 'y', 2: 'x', length: 3 };
+            var same = (a, b) => a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+            ",
+        )
+        .unwrap();
+    for source in [
+        "many.indexOf(70) === 70 && many.indexOf(70, 71) === 170 && many.indexOf(70, -100) === 270",
+        "many.lastIndexOf(70) === 270 && many.lastIndexOf(70, 269) === 170 && many.lastIndexOf(70, -231) === -1",
+        "many.lastIndexOf(0) === 200 && many.lastIndexOf(0, 0) === 0 && many.lastIndexOf(0, -301) === -1",
+        "many.indexOf(100) === -1 && !many.includes(100) && many.includes(99, 299) && !many.includes(98, 299)",
+        "many.indexOf(1, 300) === -1 && many.indexOf(1, -1000) === 1 && [].indexOf(1) === -1",
+        "holes.indexOf(undefined) === 3 && holes.lastIndexOf(undefined) === 3 && holes.includes(undefined)",
+        "[1, , 3].includes(undefined) && [1, , 3].indexOf(undefined) === -1 && ![1, 3].includes(undefined)",
+        "new Array(5).includes(undefined) && !new Array(5).includes(null) && new Array(5).indexOf(undefined) === -1",
+        "holes.indexOf(NaN) === -1 && holes.includes(NaN) && holes.indexOf(0) === 5 && holes.includes(0)",
+        "holes.indexOf('a') === 6 && holes.lastIndexOf('a') === 9 && holes.indexOf('c') === -1 && holes.indexOf('ab') === -1",
+        "[1n, 2n].indexOf(2n) === 1 && [1, 1.5].includes(1.5) && ['1'].indexOf(1) === -1 && [holes].indexOf(holes) === 0",
+        "['é', '€', 'é€'].indexOf('é' + '€') === 2 && ['ab'.repeat(90)].indexOf('ab'.repeat(90)) === 0",
+        "[].indexOf.call(alike, 'x', 1) === 2 && [].lastIndexOf.call(alike, 'y') === 1 && [].includes.call(alike, 'y')",
+        "(() => { const a = [1, 2, 3]; return a.indexOf(3, { valueOf() { a.length = 1; return 0; } }) === -1; })()",
+        "same(holes.map((v) => v).flat(), [1, 3, undefined, NaN, -0, 'a', 'b', 'a']) && !(1 in holes.map((v) => v))",
+        "same([1, 2, 3, 4].fill(9, 1, 3), [1, 9, 9, 4]) && same(new Array(3).fill(0), [0, 0, 0])",
+        "same([1, , 3].fill(7), [7, 7, 7]) && same([1, 2].fill(5, 2), [1, 2]) && same([].fill(1), [])",
+        "same(many.filter((v) => v > 97), [98, 99, 98, 99, 98, 99]) && many.map((v) => v + 1)[299] === 100",
+        "same(many.concat([1, 2]).slice(298), [98, 99, 1, 2]) && [, 1].concat([, 2]).length === 4 && !(0 in [, 1].concat([]))",
+        "same([1, 2, 3, 4, 5].splice(1, 2), [2, 3]) && same(Array.from(new Set([3, 1, 3])), [3, 1])",
+        "['b', 'é', 'a', '€', 'ab', 'b'].sort().join() === 'a,ab,b,b,é,€' && [10, 9, 1].sort().join() === '1,10,9'",
+    ] {
+        holds(&context, source);
+    }
+}
+
+#[test]
+fn texts_are_found_from_both_ends() {
+    let runtime = Runtime::new();
+    let context = runtime.context();
+    for source in [
+        "'banana'.indexOf('an') === 1 && 'banana'.indexOf('an', 2) === 3 && 'banana'.indexOf('an', 4) === -1",
+        "'banana'.indexOf('a') === 1 && 'banana'.indexOf('a', 5) === 5 && 'banana'.indexOf('a', 6) === -1",
+        "'banana'.indexOf('') === 0 && 'banana'.indexOf('', 9) === 6 && ''.indexOf('') === 0 && ''.indexOf('a') === -1",
+        "'banana'.lastIndexOf('an') === 3 && 'banana'.lastIndexOf('an', 2) === 1 && 'banana'.lastIndexOf('b') === 0",
+        "'banana'.lastIndexOf('') === 6 && 'banana'.lastIndexOf('', 2) === 2 && 'ab'.lastIndexOf('abc') === -1",
+        "'a€b€é'.indexOf('€', 2) === 3 && 'a€b€é'.indexOf('é') === 4 && 'abc'.indexOf('€') === -1",
+        "'a€b€é'.lastIndexOf('b') === 2 && 'a€b€é'.includes('€é') && !'a€b€é'.includes('€€')",
+        "'a,b,,c'.split(',').join('|') === 'a|b||c' && 'a€b'.split('€').join() === 'a,b' && 'aaa'.replaceAll('aa', 'b') === 'ba'",
+        "'a' < 'b' && 'a' < 'ab' && !('b' < 'ab') && 'é' < '€' && 'z' < 'é' && 'a' <= 'a' && !('a' > 'a')",
+    ] {
+        holds(&context, source);
+    }
+}
+
+#[test]
+fn a_big_int_prints_every_digit() {
+    let runtime = Runtime::new();
+    let context = runtime.context();
+    for source in [
+        "(0n).toString() === '0' && (-7n).toString() === '-7' && String(10n ** 19n) === '1' + '0'.repeat(19)",
+        "String(2n ** 64n) === '18446744073709551616' && String(2n ** 64n - 1n) === '18446744073709551615'",
+        "[18, 19, 20, 38, 57, 100].every((n) => String(10n ** BigInt(n)) === '1' + '0'.repeat(n) \
+         && String(10n ** BigInt(n) - 1n) === '9'.repeat(n))",
+        "Array.from({ length: 35 }, (_, i) => i + 2).every((radix) => { \
+         const big = 123456789012345678901234567890n * 7n ** 90n; let value = 0n; \
+         for (const digit of big.toString(radix)) value = value * BigInt(radix) + BigInt(parseInt(digit, radix)); \
+         return value === big; })",
+        "(255n).toString(16) === 'ff' && (3n ** 30n).toString(3) === '1' + '0'.repeat(30)",
     ] {
         holds(&context, source);
     }
