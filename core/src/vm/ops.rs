@@ -909,6 +909,7 @@ fn less(cx: &mut Cx<'_>, x: Value, y: Value, left_first: bool) -> Result<Option<
         root(cx, px);
         root(cx, py);
         if let (Some(a), Some(b)) = (px.as_string(), py.as_string()) {
+            error::work(cx, cx.heap.string_len(a).min(cx.heap.string_len(b)))?;
             return Ok(Some(string_cmp(cx.heap, a, b) == Ordering::Less));
         }
         if px.as_bigint().is_some() && py.as_string().is_some() {
@@ -972,6 +973,19 @@ pub(crate) fn strict_eq(heap: &Heap, x: Value, y: Value) -> bool {
     x == y
 }
 
+/// Counts a [`strict_eq`] to the interrupt poll: two strings of one length
+/// may be read whole.
+#[inline]
+pub(crate) fn eq_work(cx: &mut Cx<'_>, x: Value, y: Value) -> Result<(), Throw> {
+    if let (Some(a), Some(b)) = (x.as_string(), y.as_string()) {
+        let length = cx.heap.string_len(a);
+        if length == cx.heap.string_len(b) {
+            return error::work(cx, length);
+        }
+    }
+    Ok(())
+}
+
 /// `SameValueZero` over the heap.
 pub(crate) fn same_value_zero_heap(heap: &Heap, x: Value, y: Value) -> bool {
     if let (Some(a), Some(b)) = (x.as_f64(), y.as_f64()) {
@@ -985,6 +999,7 @@ pub(crate) fn same_value_zero_heap(heap: &Heap, x: Value, y: Value) -> bool {
 pub(crate) fn loose_eq(cx: &mut Cx<'_>, x: Value, y: Value) -> Result<bool, Throw> {
     let (kx, ky) = (class(x), class(y));
     if kx == ky {
+        eq_work(cx, x, y)?;
         return Ok(kx == Class::Nullish || strict_eq(cx.heap, x, y));
     }
     use Class as C;

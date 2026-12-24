@@ -4,6 +4,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::joined::{building, list_entry};
 use super::{
     Native, accessor, install_constructor, link_constructor, methods, string_text, this_object,
 };
@@ -696,6 +697,16 @@ pub(crate) fn group(
     property: bool,
     create: impl FnOnce(&mut Cx<'_>) -> Result<ObjectId, Throw>,
 ) -> Result<Value, Throw> {
+    building(cx, |cx| group_into(cx, items, callback, property, create))
+}
+
+fn group_into(
+    cx: &mut Cx<'_>,
+    items: Value,
+    callback: Value,
+    property: bool,
+    create: impl FnOnce(&mut Cx<'_>) -> Result<ObjectId, Throw>,
+) -> Result<Value, Throw> {
     if items.is_undefined() || items.is_null() {
         return Err(error::not_iterable_nullish(cx, items));
     }
@@ -715,6 +726,8 @@ pub(crate) fn group(
     let mut k = 0u64;
     while let Some(value) = iter::step(cx, &mut iterator)? {
         root(cx, value);
+        // The value in its group, and with its key on the root stack.
+        list_entry(cx, k as usize, 3 * size_of::<Value>())?;
         let key = crate::vm::call(
             cx,
             callback,

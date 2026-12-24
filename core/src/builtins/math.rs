@@ -4,6 +4,7 @@
 
 use alloc::vec::Vec;
 
+use super::joined::{building, list_entry};
 use super::{Native, define, methods, plain_object, to_string_tag};
 use crate::heap::HeapError;
 use crate::runtime::Intrinsic;
@@ -332,24 +333,34 @@ pub(super) fn sum_precise(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thro
         return Err(error::not_iterable_nullish(cx, items));
     }
     let mut record = iter::get_iterator(cx, items)?;
+    building(cx, |cx| {
+        let values = numbers(cx, &mut record)?;
+        let mut sum = SumPrecise::new();
+        for value in values {
+            sum.add(value);
+        }
+        Ok(number(sum.result()))
+    })
+}
+
+/// The numbers the iterator yields, which count to the heap cap. Within
+/// [`building`].
+fn numbers(cx: &mut Cx<'_>, record: &mut iter::Iter) -> Result<Vec<f64>, Throw> {
     let mut values = Vec::new();
-    while let Some(value) = iter::step(cx, &mut record)? {
+    while let Some(value) = iter::step(cx, record)? {
         if values.len() as u64 + 1 >= (1u64 << 53) {
             let error = error::range_error(cx, "too many values");
-            iter::close(cx, &record, Err(error))?;
+            iter::close(cx, record, Err(error))?;
         }
         let Some(value) = value.as_f64() else {
             let error = error::type_error(cx, "not a number");
-            iter::close(cx, &record, Err(error))?;
+            iter::close(cx, record, Err(error))?;
             unreachable!("close rethrows");
         };
+        list_entry(cx, values.len(), size_of::<f64>())?;
         values.push(value);
     }
-    let mut sum = SumPrecise::new();
-    for value in values {
-        sum.add(value);
-    }
-    Ok(number(sum.result()))
+    Ok(values)
 }
 
 /// The exact sum of `Math.sumPrecise` (ES2026): a fixed-point accumulator

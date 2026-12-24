@@ -244,10 +244,19 @@ pub(super) fn escape(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
         return Err(error::type_error(cx, "not a string"));
     };
     let text = units(cx, string)?;
-    let mut out = Vec::with_capacity(text.len() * 2);
+    let out = within_bounds(cx, |most| escape_units(&text, most))?;
+    string_units(cx, &out)
+}
+
+/// [`escape`] of `text`, or `None` when it is longer than `most` units.
+fn escape_units(text: &[u16], most: usize) -> Option<Vec<u16>> {
+    let mut out = Vec::with_capacity(text.len());
     let push_text = |out: &mut Vec<u16>, text: String| out.extend(text.encode_utf16());
     // QuickJS's `js_regexp_escape`, by code point.
     for (index, point) in char::decode_utf16(text.iter().copied()).enumerate() {
+        if out.len() > most {
+            return None;
+        }
         let point = point.map_or_else(|error| u32::from(error.unpaired_surrogate()), u32::from);
         let first = index == 0;
         match point {
@@ -288,7 +297,7 @@ pub(super) fn escape(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
             }
         }
     }
-    string_units(cx, &out)
+    Some(out)
 }
 
 // ---- accessors ----

@@ -9,6 +9,9 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
 
+use oxide_regexp::unicode::CodeUnitBuf;
+use oxide_regexp::unicode::normalize::{NormalizationForm, normalize_with_limit};
+
 use super::joined::{Growth, Joined, building, fits, list_entry, within_bounds};
 use super::{
     Native, install_constructor, link_constructor, methods, string_repr, string_units, this_string,
@@ -879,17 +882,13 @@ pub(super) fn locale_compare(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, T
     let string = this_string(cx, &site)?;
     let that = site.arg(cx, 0);
     let that = to_string_id(cx, that)?;
-    let normalize = |text: Vec<u16>| match oxide_regexp::unicode::normalize::normalize(
-        &text[..],
-        oxide_regexp::unicode::normalize::NormalizationForm::Nfc,
-    ) {
-        Ok(oxide_regexp::unicode::CodeUnitBuf::Latin1(bytes)) => {
-            bytes.into_iter().map(u16::from).collect()
-        }
-        Ok(oxide_regexp::unicode::CodeUnitBuf::Utf16(units)) => units,
-        Err(_) => text,
+    let nfc = |cx: &mut Cx<'_>, string: StringId| -> Result<Vec<u16>, Throw> {
+        Ok(match normalized(cx, string, NormalizationForm::Nfc)? {
+            CodeUnitBuf::Latin1(bytes) => bytes.into_iter().map(u16::from).collect(),
+            CodeUnitBuf::Utf16(units) => units,
+        })
     };
-    let (a, b) = (normalize(units(cx, string)?), normalize(units(cx, that)?));
+    let (a, b) = (nfc(cx, string)?, nfc(cx, that)?);
     Ok(Value::int32(match a.cmp(&b) {
         core::cmp::Ordering::Less => -1,
         core::cmp::Ordering::Equal => 0,
@@ -897,8 +896,19 @@ pub(super) fn locale_compare(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, T
     }))
 }
 
+/// The text of `string` in `form`. A unit is looked up several times, for
+/// which it counts as sixteen copied.
+fn normalized(
+    cx: &mut Cx<'_>,
+    string: StringId,
+    form: NormalizationForm,
+) -> Result<CodeUnitBuf, Throw> {
+    let text = units(cx, string)?;
+    error::work(cx, text.len().saturating_mul(16))?;
+    within_bounds(cx, |most| normalize_with_limit(&text[..], form, most).ok())
+}
+
 pub(super) fn normalize(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
-    use oxide_regexp::unicode::normalize::NormalizationForm;
     let string = this_string(cx, &site)?;
     let form = site.arg(cx, 0);
     let form = if form.is_undefined() {
@@ -913,13 +923,9 @@ pub(super) fn normalize(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
             _ => return Err(error::range_error(cx, "bad normalization form")),
         }
     };
-    let text = units(cx, string)?;
-    match oxide_regexp::unicode::normalize::normalize(&text[..], form) {
-        Ok(oxide_regexp::unicode::CodeUnitBuf::Latin1(bytes)) => {
-            string_repr(cx, StringRepr::OneByte(bytes.into()))
-        }
-        Ok(oxide_regexp::unicode::CodeUnitBuf::Utf16(units)) => string_units(cx, &units),
-        Err(_) => Err(error::range_error(cx, "invalid string length")),
+    match normalized(cx, string, form)? {
+        CodeUnitBuf::Latin1(bytes) => string_repr(cx, StringRepr::OneByte(bytes.into())),
+        CodeUnitBuf::Utf16(units) => string_units(cx, &units),
     }
 }
 
@@ -1248,12 +1254,9 @@ fn map_case(cx: &mut Cx<'_>, site: CallSite, upper: bool) -> Result<Value, Throw
     let text = units(cx, string)?;
     // A Latin-1 result is made from its bytes, with no widening and
     // narrowing again.
-    match super::case::convert(&text, upper) {
-        Some(oxide_regexp::unicode::CodeUnitBuf::Latin1(bytes)) => {
-            string_repr(cx, StringRepr::OneByte(bytes.into()))
-        }
-        Some(oxide_regexp::unicode::CodeUnitBuf::Utf16(units)) => string_units(cx, &units),
-        None => Err(error::string_too_long(cx)),
+    match within_bounds(cx, |most| super::case::convert(&text, upper, most))? {
+        CodeUnitBuf::Latin1(bytes) => string_repr(cx, StringRepr::OneByte(bytes.into())),
+        CodeUnitBuf::Utf16(units) => string_units(cx, &units),
     }
 }
 
@@ -1300,20 +1303,32 @@ fn html(
         // B.2.2.2.1 step 4: `ToString(value)` (undefined and null too).
         let value = site.arg(cx, 0);
         let value = to_string_id(cx, value)?;
+        let value = units(cx, value)?;
         out.extend(format!(" {attribute}=\"").encode_utf16());
-        for unit in cx.heap.string(value).repr().units() {
-            if unit == u16::from(b'"') {
-                out.extend("&quot;".encode_utf16());
-            } else {
-                out.push(unit);
-            }
-        }
+        out.extend(within_bounds(cx, |most| quote_attribute(&value, most))?);
         out.push(u16::from(b'"'));
     }
     out.push(u16::from(b'>'));
     out.extend(cx.heap.string(string).repr().units());
     out.extend(format!("</{tag}>").encode_utf16());
     string_units(cx, &out)
+}
+
+/// `value` with its quotes as `&quot;`, or `None` when it is longer than
+/// `most` units.
+fn quote_attribute(value: &[u16], most: usize) -> Option<Vec<u16>> {
+    let mut out = Vec::with_capacity(value.len());
+    for &unit in value {
+        if out.len() > most {
+            return None;
+        }
+        if unit == u16::from(b'"') {
+            out.extend("&quot;".encode_utf16());
+        } else {
+            out.push(unit);
+        }
+    }
+    Some(out)
 }
 
 macro_rules! html_methods {

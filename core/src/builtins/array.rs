@@ -952,6 +952,7 @@ pub(super) fn index_of(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> 
     for index in from..length {
         if has_at(cx, object, index)? {
             let value = get_at(cx, object, index)?;
+            ops::eq_work(cx, value, search)?;
             if ops::strict_eq(cx.heap, value, search) {
                 return Ok(index_value(index));
             }
@@ -982,6 +983,7 @@ pub(super) fn last_index_of(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Th
         let at = index as u64;
         if has_at(cx, object, at)? {
             let value = get_at(cx, object, at)?;
+            ops::eq_work(cx, value, search)?;
             if ops::strict_eq(cx.heap, value, search) {
                 return Ok(index_value(at));
             }
@@ -1002,6 +1004,7 @@ pub(super) fn includes(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> 
     let from = relative_index(cx, from, length, 0)?;
     for index in from..length {
         let value = get_at(cx, object, index)?;
+        ops::eq_work(cx, value, search)?;
         if internal::same_value_zero(cx, value, search) {
             return Ok(Value::TRUE);
         }

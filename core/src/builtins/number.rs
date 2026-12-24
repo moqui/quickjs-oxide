@@ -4,8 +4,6 @@
 //! `toFixed`, `toExponential`, `toPrecision`, `toLocaleString` and `valueOf`
 //! with QuickJS's digits.
 
-use alloc::vec::Vec;
-
 use super::{Native, define, install_constructor, link_constructor, methods, string_text};
 use crate::heap::HeapError;
 use crate::heap::object::ObjectKind;
@@ -75,10 +73,7 @@ pub(super) fn constructor(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thro
         let value = site.arg(cx, 0);
         let numeric = ops::to_numeric(cx, value)?;
         if numeric.as_bigint().is_some() {
-            // The decimal text parses to the correctly rounded number.
-            let text = ops::big(cx.heap, numeric).to_text(10);
-            let units: Vec<u16> = text.encode_utf16().collect();
-            number::number(number::parse(&units))
+            number::number(ops::big(cx.heap, numeric).to_f64())
         } else {
             numeric
         }

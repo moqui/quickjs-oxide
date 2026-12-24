@@ -183,6 +183,76 @@ fn split_and_replace_keep_their_pieces() {
 }
 
 #[test]
+fn long_and_short_texts_and_lists_give_the_same_results() {
+    let runtime = Runtime::new();
+    let context = runtime.context();
+    context
+        .eval(
+            r"
+            // Past the counts a list is looked at, and in any order.
+            var pieces = Array.from({ length: 2100 }, (_, i) => 'p' + i);
+            var sizes = [1, 2, 8, 9, 20, 700];
+            var above = '\u0301', below = '\u0323', cedilla = '\u0327';
+            ",
+        )
+        .unwrap();
+    for source in [
+        "pieces.join(', ').split(', ').every((piece, i) => piece === 'p' + i)",
+        "pieces.join(', ').split(', ').length === 2100",
+        "pieces.join('-').split(/-/).every((piece, i) => piece === 'p' + i)",
+        "pieces.join('').split('').join('') === pieces.join('')",
+        // Marks go by class, those of one class as they were.
+        "'e\\u0301\\u0323'.normalize('NFD') === 'e\\u0323\\u0301'",
+        "sizes.every((n) => ('e' + (above + below + cedilla).repeat(n) + 'x').normalize('NFD') \
+         === 'e' + cedilla.repeat(n) + below.repeat(n) + above.repeat(n) + 'x')",
+        "sizes.every((n) => ('a' + (above + '\\u0300').repeat(n)).normalize('NFD') \
+         === 'a' + (above + '\\u0300').repeat(n))",
+        "'e\\u0301'.normalize() === 'é' && 'é'.normalize('NFD') === 'e\\u0301'",
+        "'\\uFB01'.normalize('NFKC') === 'fi' && 'abc'.normalize() === 'abc'",
+        "'é'.localeCompare('e\\u0301') === 0 && 'a'.localeCompare('b') === -1 && 'b'.localeCompare('a') === 1",
+        "sizes.every((n) => ('e' + (above + below).repeat(n)).localeCompare('e' + (below + above).repeat(n)) === 0)",
+        "sizes.every((n) => 'ß'.repeat(n).toUpperCase() === 'SS'.repeat(n) && 'É'.repeat(n).toLowerCase() === 'é'.repeat(n))",
+        "sizes.every((n) => 'x'.anchor('\"'.repeat(n)) === '<a name=\"' + '&quot;'.repeat(n) + '\">x</a>')",
+        "sizes.every((n) => RegExp.escape('a-b'.repeat(n)) === '\\\\x61\\\\x2db' + 'a\\\\x2db'.repeat(n - 1))",
+        "[3, 17000].every((n) => JSON.stringify({ ['\"'.repeat(n)]: 1 }) === '{\"' + '\\\\\"'.repeat(n) + '\":1}')",
+        "new Uint16Array(new Set(pieces.keys())).every((value, i) => value === i)",
+        "Uint16Array.from(pieces.keys(), (value) => value + 1).every((value, i) => value === i + 1)",
+        "Math.sumPrecise(pieces.keys()) === 2100 * 2099 / 2",
+        "Object.groupBy(pieces.keys(), (value) => value % 2 ? 'odd' : 'even').odd.length === 1050",
+        "Map.groupBy(pieces.keys(), (value) => value % 3).get(2)[1] === 5",
+        "new Uint8Array([1, 2, 3, 4]).copyWithin(1, 0, 2).join() === '1,1,2,4'",
+        // Comparisons of equal and of nearly equal long strings.
+        "sizes.every((n) => { const a = 'ab'.repeat(n * 100), b = 'ab'.repeat(n * 100); \
+         return a === b && a == b && !(a < b) && a < b + 'a' && a !== b.slice(1) + 'c' \
+         && [a].indexOf(b) === 0 && [a].includes(b) && [a].lastIndexOf(b) === 0; })",
+    ] {
+        holds(&context, source);
+    }
+}
+
+#[test]
+fn a_big_int_becomes_the_nearest_number() {
+    let runtime = Runtime::new();
+    let context = runtime.context();
+    for source in [
+        "Number(0n) === 0 && 1 / Number(-0n) === Infinity && Number(1n) === 1 && Number(-7n) === -7",
+        "Number(2n ** 64n) === 18446744073709551616 && Number(2n ** 1023n) === 2 ** 1023",
+        // Halfway between two numbers: the even one.
+        "Number(2n ** 53n + 1n) === 9007199254740992 && Number(2n ** 53n + 3n) === 9007199254740996",
+        "Number(-(2n ** 53n + 1n)) === -9007199254740992",
+        "Number(2n ** 100n + 2n ** 47n) === 2 ** 100 && Number(2n ** 100n + 2n ** 47n + 1n) > 2 ** 100",
+        "Number(2n ** 1024n) === Infinity && Number(-(2n ** 5000n)) === -Infinity",
+        "Number(2n ** 1024n - 2n ** 970n) === Infinity \
+         && Number(2n ** 1024n - 2n ** 970n - 1n) === Number.MAX_VALUE",
+        "Array.from({ length: 700 }, (_, k) => 3n ** BigInt(k) + 1n) \
+         .every((big) => Number(big) === Number(big.toString()) && Number(-big) === -Number(big))",
+        "typeof new Number(5n) === 'object' && new Number(5n) + 1 === 6",
+    ] {
+        holds(&context, source);
+    }
+}
+
+#[test]
 fn large_big_ints_divide_print_and_compare() {
     let runtime = Runtime::new();
     let context = runtime.context();

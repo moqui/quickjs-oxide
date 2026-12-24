@@ -1200,7 +1200,7 @@ impl Serializer {
                             unreachable!("an object member has a key")
                         };
                         let name = super::object::key_string(cx, key)?;
-                        quote_string(&mut self.out, cx.heap, name);
+                        self.quote(cx, name.as_string().unwrap())?;
                     }
                 }
                 self.out.push_byte(b':');
@@ -1302,10 +1302,7 @@ impl Serializer {
             } else {
                 b"false"
             }),
-            Kind::String if cx.heap.string_len(value.as_string().unwrap()) > Growth::STEP => {
-                self.quote_long(cx, value.as_string().unwrap())?;
-            }
-            Kind::String => quote_string(&mut self.out, cx.heap, value),
+            Kind::String => self.quote(cx, value.as_string().unwrap())?,
             Kind::Int32 => self
                 .out
                 .push_bytes(ops::Digits::new(value.as_int32().unwrap()).as_bytes()),
@@ -1334,6 +1331,15 @@ impl Serializer {
             _ => return Ok(Prepared::Done(false)),
         }
         Ok(Prepared::Done(true))
+    }
+
+    #[inline]
+    fn quote(&mut self, cx: &mut Cx<'_>, string: StringId) -> Result<(), Throw> {
+        if cx.heap.string_len(string) > Growth::STEP {
+            return self.quote_long(cx, string);
+        }
+        quote_string(&mut self.out, cx.heap, Value::string(string));
+        Ok(())
     }
 
     /// [`quote_string`] of a long string, whose text may be six times as
@@ -1458,7 +1464,7 @@ fn make_plan(heap: &Heap, shape: ShapeId, to_json: PropertyKey) -> Option<Rc<Pla
             KeyKind::Index(_) => return None,
             KeyKind::String(name) => name,
         };
-        if heap.string(name).array_index() != NONE {
+        if heap.string(name).array_index() != NONE || heap.string_len(name) > Growth::STEP {
             return None;
         }
         if flags.has(PropertyFlags::ACCESSOR) || flags.has(PropertyFlags::AUTOINIT) {

@@ -345,29 +345,46 @@ fn combining_class(code_point: u32) -> u32 {
     }
 }
 
-fn canonical_order(code_points: &mut [u32]) {
+/// Puts each run of combining marks in the order of their classes; marks of
+/// one class keep theirs.
+fn canonical_order(code_points: &mut [u32]) -> Result<(), StringError> {
     let mut index = 0;
     while index < code_points.len() {
-        if combining_class(code_points[index]) == 0 {
-            index += 1;
-            continue;
-        }
-
         let start = index;
-        let mut end = start + 1;
-        while end < code_points.len() && combining_class(code_points[end]) != 0 {
-            let code_point = code_points[end];
-            let class = combining_class(code_point);
-            let mut insertion = end;
-            while insertion > start && combining_class(code_points[insertion - 1]) > class {
-                code_points[insertion] = code_points[insertion - 1];
-                insertion -= 1;
-            }
-            code_points[insertion] = code_point;
-            end += 1;
+        while index < code_points.len() && combining_class(code_points[index]) != 0 {
+            index += 1;
         }
-        index = end;
+        order_marks(&mut code_points[start..index])?;
+        // The starter that ends the run.
+        index += 1;
     }
+    Ok(())
+}
+
+fn order_marks(marks: &mut [u32]) -> Result<(), StringError> {
+    if marks.len() <= 16 {
+        marks.sort_by_key(|&mark| combining_class(mark));
+        return Ok(());
+    }
+    // One pass that counts the marks of each class and one that places them.
+    let mut places = [0_usize; 256];
+    for &mark in &*marks {
+        places[combining_class(mark) as usize] += 1;
+    }
+    let mut next = 0;
+    for place in &mut places {
+        next += core::mem::replace(place, next);
+    }
+    let mut ordered = Vec::new();
+    try_reserve_exact(&mut ordered, marks.len())?;
+    ordered.resize(marks.len(), 0);
+    for &mark in &*marks {
+        let place = &mut places[combining_class(mark) as usize];
+        ordered[*place] = mark;
+        *place += 1;
+    }
+    marks.copy_from_slice(&ordered);
+    Ok(())
 }
 
 fn unicode_compose_pair(first: u32, second: u32) -> Option<u32> {
@@ -501,7 +518,7 @@ pub fn normalize_code_points<U: CodeUnits + ?Sized>(
         let code_point = next_code_point(input, &mut index);
         append_decomposed(&mut output, code_point, form.is_compatibility())?;
     }
-    canonical_order(&mut output);
+    canonical_order(&mut output)?;
     if !form.is_decomposed() {
         compose(&mut output);
     }

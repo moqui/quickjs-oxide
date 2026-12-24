@@ -191,7 +191,7 @@ A read of a bare name through an exotic global prototype is two hooks (`has`, `g
 
 - **Recursion depth.** Rust → JavaScript → Rust recursion through a host function fits about 725 levels in the default 1 MiB native-stack budget in a release build and about 46 in a debug build; a builtin's re-entry reaches more (`Array.prototype.map`: 1,063 in release). The 1,000-level test runs on a thread with a 256 MiB stack.
 - **UTF-16 text to `String`.** Converting wide text to a Rust `String` costs about 55 instructions per code unit, in std's `String::from_utf16_lossy`. A host function that only reads or forwards text takes `JsString` instead.
-- **Interrupt latency.** Built-ins poll in their loops ([Interrupts](#interrupts)), but a few operations run to their end between two polls: a property lookup along a very long prototype chain, one comparison of two very long strings (their common prefix), `Date.parse`'s copy of its text, and the text of a BigInt of the largest size, whose work is counted before it starts.
+- **Interrupt latency.** Built-ins poll in their loops ([Interrupts](#interrupts)), but a single operation on a very long text or number may run to its end between two polls.
 - **The interrupt flag stays set.** `InterruptHandle::interrupt` stops every later evaluation until `clear()`.
 - **Host exotic objects print their ordinary properties.** The printer reads the heap and calls no hook; `console.log` of one lists only what the ordinary fallback stored.
 - **An exotic prototype disables the hole fast path.** As for a `Proxy` or a prototype with index properties, a host exotic object used as a prototype clears `holes_writable`, so a write into an array hole walks the chain heap-wide from then on.

@@ -12,7 +12,7 @@ use core::cmp::Ordering;
 
 use super::bigint::to_index;
 use super::buffer::{is_buffer, new_array_buffer};
-use super::joined::{Growth, Joined, building, fits};
+use super::joined::{Growth, Joined, building, fits, list_entry};
 use super::{Native, accessor, getter, methods};
 use crate::heap::HeapError;
 use crate::heap::buffer::{ElementKind, View};
@@ -353,7 +353,24 @@ pub(super) fn abstract_constructor(cx: &mut Cx<'_>, _site: CallSite) -> Result<V
     Err(error::type_error(cx, "cannot be called"))
 }
 
+/// The values the iterator yields, rooted, which count to the heap cap.
+/// Within [`building`], as long as the list is in use.
+fn iterated(cx: &mut Cx<'_>, record: &mut iter::Iter) -> Result<Vec<Value>, Throw> {
+    let mut values = Vec::new();
+    while let Some(value) = iter::step(cx, record)? {
+        root(cx, value);
+        // The value here and on the root stack.
+        list_entry(cx, values.len(), 2 * size_of::<Value>())?;
+        values.push(value);
+    }
+    Ok(values)
+}
+
 fn construct(cx: &mut Cx<'_>, site: CallSite, kind: ElementKind) -> Result<Value, Throw> {
+    building(cx, |cx| construct_from(cx, site, kind))
+}
+
+fn construct_from(cx: &mut Cx<'_>, site: CallSite, kind: ElementKind) -> Result<Value, Throw> {
     if !site.construct {
         return Err(error::type_error(cx, "must be called with new"));
     }
@@ -384,12 +401,7 @@ fn construct(cx: &mut Cx<'_>, site: CallSite, kind: ElementKind) -> Result<Value
             } else {
                 iter::from_method(cx, first, method)?
             };
-            let mut values = Vec::new();
-            while let Some(value) = iter::step(cx, &mut record)? {
-                root(cx, value);
-                values.push(value);
-            }
-            values
+            iterated(cx, &mut record)?
         }
         None => {
             let length = internal::length_of_array_like(cx, source)?;
@@ -555,6 +567,10 @@ constructors! {
 
 /// `%TypedArray%.from(source, mapfn, thisArg)`.
 pub(super) fn from(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
+    building(cx, |cx| from_source(cx, site))
+}
+
+fn from_source(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let constructor = site.this(cx);
     let (source, mapper, this_arg) = (site.arg(cx, 0), site.arg(cx, 1), site.arg(cx, 2));
     // 23.2.2.1 steps 2–3: the constructor, then the mapper.
@@ -569,12 +585,7 @@ pub(super) fn from(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
         Some(method) => {
             root(cx, method);
             let mut record = iter::from_method(cx, source, method)?;
-            let mut values = Vec::new();
-            while let Some(value) = iter::step(cx, &mut record)? {
-                root(cx, value);
-                values.push(value);
-            }
-            Some(values)
+            Some(iterated(cx, &mut record)?)
         }
         None => None,
     };
@@ -716,6 +727,7 @@ pub(super) fn copy_within(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thro
     let from = relative(cx, start, length, 0)?;
     let last = relative(cx, end, length, length)?;
     let count = last.saturating_sub(from).min(length - to);
+    error::work(cx, count)?;
     if count > 0 {
         let Some(length) = typed::length(cx.heap, object) else {
             return Err(error::type_error(cx, OUT_OF_BOUNDS));
