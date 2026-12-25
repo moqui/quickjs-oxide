@@ -94,6 +94,16 @@ pub trait Host {
         false
     }
 
+    /// The most steps one regular expression match may take; past it the
+    /// match throws an `InternalError` a script can catch, where
+    /// [`Host::interrupt`] ends the script. Without one (`None`, the
+    /// default), only the interrupt stops a pattern that backtracks without
+    /// end. Asked at the matcher's polls, every
+    /// 10,000 steps, so a limit is held to that many.
+    fn regexp_step_limit(&mut self) -> Option<u64> {
+        None
+    }
+
     /// The independent nanosecond clock used to time collection pauses.
     fn monotonic(&mut self) -> Monotonic {
         Monotonic::NONE

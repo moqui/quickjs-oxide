@@ -72,6 +72,15 @@ pub trait Host {
         false
     }
 
+    /// The most steps one regular expression match may take, held to within
+    /// 10,000: past it the match throws an `InternalError` the script can
+    /// catch, where [`Host::interrupt`] ends the script. The default is no
+    /// limit, so only the interrupt stops a pattern that backtracks without
+    /// end.
+    fn regexp_step_limit(&mut self) -> Option<u64> {
+        None
+    }
+
     /// The independent monotonic nanosecond clock used to time collection.
     /// Targets without the process clock report zero-length pauses.
     fn monotonic(&mut self) -> Monotonic {
@@ -146,6 +155,10 @@ impl<H: Host> oxide_core::host::Host for Hosted<H> {
 
     fn read_file(&mut self, path: &str) -> Option<String> {
         self.0.read_file(path)
+    }
+
+    fn regexp_step_limit(&mut self) -> Option<u64> {
+        self.0.regexp_step_limit()
     }
 
     fn interrupt(&mut self) -> bool {

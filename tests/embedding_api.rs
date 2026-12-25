@@ -2121,6 +2121,48 @@ fn a_host_hook_sets_a_deadline() {
     assert!(std::time::Instant::now() >= deadline);
 }
 
+/// A host's limit on the steps of one match throws an error the script can
+/// catch, and the runtime goes on; a match within it, a loop of many matches
+/// that together pass it, and a runtime without a limit are left alone.
+#[test]
+fn a_host_limits_the_steps_of_one_regexp_match() {
+    struct Limited(Option<u64>);
+    impl Host for Limited {
+        fn regexp_step_limit(&mut self) -> Option<u64> {
+            self.0
+        }
+    }
+    let run = |limit: Option<u64>, source: &str| {
+        let runtime = Runtime::with_host(Limited(limit), RuntimeOptions::default());
+        runtime.context().eval(source)
+    };
+    let limit = Some(1_000_000);
+    // a one-byte and a two-byte subject, and through replace
+    for source in [
+        "/(a+)+$/.test('a'.repeat(40) + '!')",
+        "/(a+)+$/.test('a'.repeat(40) + '\\u{20ac}')",
+        "('a'.repeat(40) + '!').replace(/(a+)+$/, '')",
+    ] {
+        let caught = format!(
+            "var name = 'none'; try {{ {source} }} catch (e) {{ name = e.name + ': ' + e.message }} name"
+        );
+        assert_eq!(
+            run(limit, &caught),
+            Ok(string(
+                "InternalError: regular expression takes too many steps"
+            )),
+            "{source}"
+        );
+    }
+    // each match is short, all of them take some 4 million steps
+    let many = "'ab '.repeat(200000).match(/a[a-z]*b/g).length";
+    assert_eq!(run(limit, many), Ok(Value::Int(200_000)));
+    // about 6 million steps in one match: over the limit, and within none
+    let long = "/(a+)+$/.test('a'.repeat(20) + '!')";
+    assert!(run(limit, long).is_err());
+    assert_eq!(run(None, long), Ok(Value::Bool(false)));
+}
+
 #[test]
 fn a_backtracking_regexp_stops_at_an_interrupt() {
     // (a+)+$ on a long run of a's that does not end the input backtracks

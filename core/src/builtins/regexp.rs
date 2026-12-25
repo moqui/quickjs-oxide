@@ -675,8 +675,22 @@ fn run(
     // QuickJS's `lre_check_timeout` polls: a backtracking pattern stops at
     // the embedder's deadline.
     let already = heap.vm.interrupted;
-    let interrupted =
-        || already || flag.load(core::sync::atomic::Ordering::Relaxed) || hooks.interrupt();
+    // A match past the host's own limit of steps stops too, with an error the
+    // script may catch.
+    let mut steps = 0_u64;
+    let mut past_limit = false;
+    let interrupted = || {
+        if already || flag.load(core::sync::atomic::Ordering::Relaxed) || hooks.interrupt() {
+            return true;
+        }
+        // The first poll comes after what an earlier search left of the
+        // countdown, so it counts for nothing.
+        past_limit = hooks
+            .regexp_step_limit()
+            .is_some_and(|limit| steps >= limit);
+        steps += u64::from(oxide_regexp::POLL_INTERVAL);
+        past_limit
+    };
     let mut countdown = heap.vm.regexp_poll;
     let compiled = heap.regexps.program(program);
     let result = match &heap.string(string).repr() {
@@ -700,6 +714,11 @@ fn run(
     cx.heap.vm.regexp_poll = countdown;
     result.map_err(|failure| match failure {
         ExecError::OutOfMemory => error::oom(cx.realm),
+        ExecError::Interrupted if past_limit => error::throw(
+            cx,
+            ErrorKind::Internal,
+            "regular expression takes too many steps",
+        ),
         ExecError::Interrupted => error::interrupt(cx),
         other => error::throw(cx, ErrorKind::Internal, &other.to_string()),
     })
