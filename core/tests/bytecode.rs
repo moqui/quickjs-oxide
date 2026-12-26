@@ -41,6 +41,38 @@ fn instruction_is_eight_bytes() {
 }
 
 #[test]
+fn a_name_does_not_require_the_optional_code_tables() {
+    use oxide_core::bytecode::{SourcePosition, UnitMetadata};
+
+    let mut builder = CodeBuilder::new();
+    builder.op(Opcode::ReturnUndefined);
+    let mut code = builder.finish(UnitLayout {
+        name: "named".into(),
+        ..layout(5)
+    });
+    let bytes = size_of::<CodeUnit>() + size_of::<Insn>() + "named".len();
+    assert_eq!(code.bytes(), bytes);
+    assert!(code.handlers().is_empty());
+    assert!(code.filename().is_none());
+    assert!(code.position(0).is_none());
+    assert!(code.source().is_none());
+    assert!(code.direct_eval_sites().is_empty());
+    assert!(code.atoms().is_empty());
+    assert!(code.metadata().is_none());
+
+    code.metadata_mut().positions = Box::new([SourcePosition {
+        pc: 0,
+        line: 2,
+        column: 3,
+    }]);
+    assert_eq!(code.position(0), Some((2, 3)));
+    assert_eq!(
+        code.bytes(),
+        bytes + size_of::<UnitMetadata>() + size_of::<SourcePosition>()
+    );
+}
+
+#[test]
 fn constant_array_ranges_are_validated_without_wrapping() {
     for (first, count) in [(1, 2), (u32::MAX, 2), (0, u16::MAX)] {
         let mut code = unit(8, |b| {
@@ -238,10 +270,10 @@ fn builder_patches_forward_jumps_and_decodes_operands() {
     assert_eq!(code[1].int(), i32::MIN);
     assert_eq!(code[2].imm, 0);
     let mut unit = builder.finish(layout(6));
-    unit.body_mut().captures = vec![Capture::None].into();
+    unit.captures = vec![Capture::None].into();
     assert_eq!(validate(&unit), Ok(()));
     assert_eq!(unit.temp_base(), 5);
-    assert!(unit.debug.positions.is_empty());
+    assert!(unit.positions().is_empty());
 }
 
 #[test]
@@ -405,7 +437,7 @@ fn validator_rejects_each_malformation() {
         Ok(())
     );
     let mut capturing = unit_returning();
-    capturing.body_mut().captures = vec![Capture::Register(1)].into();
+    capturing.captures = vec![Capture::Register(1)].into();
     assert_eq!(
         {
             let published = [capturing.clone()];
@@ -417,7 +449,7 @@ fn validator_rejects_each_malformation() {
         Err(E::ChildCapture(1)),
         "the parent has one register"
     );
-    capturing.body_mut().captures = vec![Capture::Outer(0)].into();
+    capturing.captures = vec![Capture::Outer(0)].into();
     assert_eq!(
         {
             let published = [capturing];
@@ -436,11 +468,11 @@ fn validator_rejects_each_malformation() {
         column: 1,
     };
     let mut lines = unit_returning();
-    lines.body_mut().debug.positions = vec![position(0), position(9)].into();
+    lines.metadata_mut().positions = vec![position(0), position(9)].into();
     assert_eq!(validate(&lines), Err(E::LineTable));
-    lines.body_mut().debug.positions = vec![position(0), position(0)].into();
+    lines.metadata_mut().positions = vec![position(0), position(0)].into();
     assert_eq!(validate(&lines), Err(E::LineTable));
-    lines.body_mut().debug.positions = vec![position(0)].into();
+    lines.metadata_mut().positions = vec![position(0)].into();
     assert_eq!(validate(&lines), Ok(()));
 
     let mut arrow = unit_returning();
@@ -458,7 +490,7 @@ fn validator_checks_handler_ranges_and_nesting() {
             }
             b.op(Opcode::ReturnUndefined);
         });
-        unit.body_mut().handlers = handlers.into();
+        unit.metadata_mut().handlers = handlers.into();
         validate(&unit)
     };
     let h = |start, end, target, register| Handler {
@@ -637,10 +669,76 @@ fn field_sites_past_255_share_the_reserved_site() {
     assert_eq!(validate(&unit), Ok(()));
 }
 
-/// Publication reserves no cache entries: a unit takes its range when it
-/// is first entered.
 #[test]
-fn publication_defers_cache_entries() {
+fn publication_rejects_code_and_sites_before_installing_either() {
+    let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
+    runtime.run_gc();
+    let cap = runtime.heap().bytes();
+    let sites = runtime.heap().ics().len();
+    let static_count = runtime.code().len();
+    runtime.heap_mut().gc_mut().limits.max_bytes = cap;
+    let mut cached = unit_returning();
+    cached.ic_count = 512;
+    let error = runtime.publish(cached.clone()).unwrap_err();
+    assert_eq!(error.kind, ValidateErrorKind::OutOfMemory);
+    assert_eq!(error.to_string(), "out of memory");
+    assert_eq!(runtime.heap().ics().len(), sites);
+    assert_eq!(runtime.code().len(), static_count);
+    for candidate in [unit_returning(), cached.clone()] {
+        let error = runtime.transient_compiler().publish(candidate).unwrap_err();
+        assert_eq!(error.kind, ValidateErrorKind::OutOfMemory);
+    }
+    assert_eq!(runtime.memory_report().code.dynamic_units, 0);
+    assert_eq!(runtime.heap().ics().len(), sites);
+    assert!(runtime.heap().bytes() <= cap);
+    runtime.heap_mut().gc_mut().limits = HeapLimits::default();
+    runtime.publish(cached).unwrap();
+    assert_eq!(runtime.heap().ics().len(), sites + 512);
+}
+
+#[test]
+fn dynamic_sites_are_charged_once_and_reused_under_a_cap() {
+    let mut rt = Runtime::new(HeapLimits::default()).unwrap();
+    rt.run_gc();
+    let before = rt.heap().bytes();
+    let caches = rt.heap().ics().bytes();
+    let mut cached = unit_returning();
+    let unit_bytes = cached.bytes();
+    cached.ic_count = 512;
+    rt.transient_compiler().publish(cached.clone()).unwrap();
+    let cap = rt.heap().bytes();
+    let charged_once = |rt: &Runtime| {
+        let code = rt.memory_report().code;
+        assert_eq!(code.dynamic_bytes, unit_bytes);
+        assert!(code.dynamic_reserved_bytes > unit_bytes);
+        assert_eq!(
+            rt.heap().bytes() - before,
+            code.dynamic_reserved_bytes + rt.heap().ics().bytes() - caches
+        );
+    };
+    charged_once(&rt);
+    rt.heap_mut().gc_mut().limits.max_bytes = cap;
+    // The first collection also gives back the spare capacity the freed
+    // sites leave; from then on the bytes stay as they are.
+    rt.transient_compiler().publish(cached.clone()).unwrap();
+    let settled = rt.heap().bytes();
+    assert!(settled <= cap);
+    for _ in 0..3 {
+        rt.transient_compiler().publish(cached.clone()).unwrap();
+        assert_eq!(rt.heap().bytes(), settled);
+        assert_eq!(rt.memory_report().code.dynamic_units, 1);
+        charged_once(&rt);
+    }
+    let caches = rt.heap().ics().bytes();
+    rt.run_gc();
+    assert_eq!(
+        rt.heap().bytes() - rt.heap().ics().bytes(),
+        settled - caches - unit_bytes - 2 * size_of::<usize>()
+    );
+}
+
+#[test]
+fn publication_reserves_cache_entries() {
     let key = PropertyKey::index(7).unwrap();
     let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
     let before = runtime.heap().ics().len();
@@ -651,13 +749,15 @@ fn publication_defers_cache_entries() {
     };
     let first = runtime.publish(unit(8, two)).unwrap();
     let second = runtime.publish(unit(8, two)).unwrap();
-    for unit in [first, second] {
-        assert_eq!(
-            runtime.code().get(unit).ic_base.get(),
-            oxide_core::bytecode::IC_UNRESERVED
-        );
-    }
-    assert_eq!(runtime.heap().ics().len(), before);
+    assert_eq!(
+        runtime.code().get(first).ic_base().unwrap() as usize,
+        before
+    );
+    assert_eq!(
+        runtime.code().get(second).ic_base().unwrap() as usize,
+        before + 2
+    );
+    assert_eq!(runtime.heap().ics().len(), before + 4);
     assert_eq!(runtime.heap().ics().filled(), 0);
 }
 

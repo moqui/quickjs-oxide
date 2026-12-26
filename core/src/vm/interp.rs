@@ -15,7 +15,7 @@ use core::cmp::Ordering;
 
 use super::arguments;
 use super::error::{self, ErrorKind};
-use super::ic::{self, FIELD_NO_SITE, GLOBAL_NO_SITE, IcEntry, IcKind};
+use super::ic::{self, FIELD_NO_SITE, GLOBAL_NO_SITE, IcEntry, IcKind, IcSite};
 use super::native::{self, CallSite};
 use super::number;
 use super::ops::{self, Arith, Relation, Unary};
@@ -100,13 +100,6 @@ fn entry_failed(
     Ok(Value::object(promise))
 }
 
-/// Reserves the cache entries of a unit whose first function is made.
-#[cold]
-#[inline(never)]
-fn reserve_caches(cx: &mut Cx<'_>, unit: &CodeUnit) {
-    cx.heap.ics.reserve(unit);
-}
-
 /// Admit a non-allocating entry before preparing its registers. Keeping all
 /// polling, growth and receiver allocation in the miss path avoids carrying
 /// call operands through helpers that can mutate the whole execution context.
@@ -120,15 +113,11 @@ fn prepare_frame(
     function: ObjectId,
     return_pc: u32,
 ) -> Result<u32, Throw> {
-    debug_assert_ne!(
-        unit.ic_base.get(),
-        crate::bytecode::IC_UNRESERVED,
-        "a unit's cache entries are reserved when its function is made"
-    );
     let parameters = unit.parameter_count as usize;
     let end = base + unit.register_count as usize;
     let vm = &mut cx.heap.vm;
     if vm.poll > 1
+        && unit.ic_base().is_some()
         && end + SPAN <= vm.registers.len()
         && !(unit.has(flags::ARGUMENTS) && argc > parameters)
     {
@@ -162,13 +151,25 @@ fn prepare_frame_slow(
     function: ObjectId,
     return_pc: u32,
 ) -> Result<u32, Throw> {
-    cx.heap.vm.registers[base] = this;
     let poll = &mut cx.heap.vm.poll;
     *poll -= 1;
     if *poll == 0 {
         // A sample counts the callee at its start, its caller at the call.
         error::poll_interrupts_entering(cx, function, return_pc)?;
     }
+    if unit.ic_base().is_none() {
+        // The caller still roots the arguments and new.target in the
+        // register file. The frame does not yet root the callee or a
+        // freshly constructed receiver. Leave the range pending on OOM.
+        let dynamic = cx
+            .heap
+            .function_bytecode(function)
+            .is_some_and(|record| cx.heap.bytecode_unit(record).is_dynamic());
+        cx.heap
+            .activate_image_caches(unit, dynamic, &[Value::object(function), this])
+            .map_err(|err| error::heap_error(cx, err))?;
+    }
+    cx.heap.vm.registers[base] = this;
     let parameters = unit.parameter_count as usize;
     let registers_end = base + unit.register_count as usize;
     if unit.has(flags::ARGUMENTS) && argc > parameters {
@@ -390,12 +391,12 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
             let value = reg(cx, insn.a);
             let object = value.as_object().expect("a literal object");
             let creator = unit.code[insn.imm as usize];
-            let site = unit.ic_base.get() as usize + creator.c as usize;
+            let site = IcSite::at(unit.active_ic_base() + creator.c as usize, insn.imm);
             let shape = cx.heap.shape_of(object).index();
-            if creator.c == FIELD_NO_SITE || cx.heap.ics.entry(site).w0 != shape {
+            if creator.c == FIELD_NO_SITE || cx.heap.ics.entry(site.index).w0 != shape {
                 let filled = creator.c != FIELD_NO_SITE
                     && cx.heap.ics.record(
-                        site,
+                        site.index,
                         IcEntry {
                             w0: shape,
                             w1: NONE,
@@ -403,7 +404,7 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
                             w3: NONE,
                         },
                     );
-                cx.heap.ics.count_miss(site, filled);
+                cx.heap.count_ic_miss(site, IcKind::Literal, filled);
             }
             (insn.a, value)
         }
@@ -739,7 +740,7 @@ fn construct_this(
     function: Value,
     unit: &CodeUnit,
     at: usize,
-    site: Option<usize>,
+    site: Option<IcSite>,
 ) -> Result<(Value, Value), Throw> {
     if !unit.has(flags::CONSTRUCTOR) {
         return Err(error::not_a_constructor(cx, function));
@@ -890,7 +891,7 @@ fn enter_callee<const CONSTRUCT: bool, const TAIL: bool>(
     frame: &Frame,
     function: Value,
     mut this: Value,
-    site: Option<usize>,
+    site: Option<IcSite>,
 ) -> Entry {
     let at = frame.base as usize;
     let mut new_target = Value::UNDEFINED;
@@ -1290,11 +1291,6 @@ fn closure_function(
     child_unit: &CodeUnit,
     scope: Option<ScopeId>,
 ) -> Result<ObjectId, Throw> {
-    // A unit takes its cache entries with its first function object, the
-    // only way to enter it, so a function never made holds none.
-    if child_unit.ic_base.get() == crate::bytecode::IC_UNRESERVED {
-        reserve_caches(cx, child_unit);
-    }
     let (prototype, cache) = closure_kind(child_unit);
     let function_prototype = cx.realm.intrinsic(prototype);
     let function = cx
@@ -1366,37 +1362,27 @@ fn materialize_native(cx: &mut Cx<'_>, function: ObjectId) -> Result<(), Throw> 
     let native = Native::from_index(index).expect("a builtin native");
     let names = cx.realm.names;
     let name = Value::string(cx.heap.native_name(index).unwrap_or(names.empty));
-    let length = native.length();
-    let mark = cx.heap.roots().mark();
-    cx.heap.roots().push(Value::object(function));
-    let result = native_properties(cx, function, name, length);
-    cx.heap.roots().truncate(mark);
-    result.map_err(|error| error::heap_error(cx, error))
+    let length = Value::int32(native.length() as i32);
+    // The plain closure's shape index (`closure_kind`).
+    unpend(cx, function, 0, &[length, name])
 }
 
-fn native_properties(
+/// Gives a pending closure its slots, with `values` in them, and the shape
+/// kept for closures of kind `cache`.
+fn unpend(
     cx: &mut Cx<'_>,
     function: ObjectId,
-    name: Value,
-    length: u32,
-) -> Result<(), crate::HeapError> {
-    // The plain closure's shape index (`closure_kind`).
-    const PLAIN: usize = 0;
-    cx.heap.unpend_closure(function, 2)?;
-    let function_prototype = cx.heap.prototype_of(function);
-    let values = [Value::int32(length as i32), name];
-    match cx.heap.closure_shapes[PLAIN] {
-        Some(shape) if cx.heap.prototype_of_shape(shape) == function_prototype => {
-            cx.heap.apply_closure_shape(function, shape, &values);
-        }
-        _ => {
-            let names = cx.realm.names;
-            crate::builtins::define_name_length(cx.heap, &names, function, name, length)?;
-            if !cx.heap.is_dictionary(function) {
-                cx.heap.closure_shapes[PLAIN] = Some(cx.heap.shape_of(function));
-            }
-        }
-    }
+    cache: usize,
+    values: &[Value],
+) -> Result<(), Throw> {
+    let prototype = cx.heap.prototype_of(function);
+    let cached = cx.heap.closure_shapes[cache]
+        .filter(|&shape| cx.heap.prototype_of_shape(shape) == prototype);
+    let shape = cx
+        .heap
+        .unpend_closure(function, cached, values)
+        .map_err(|error| error::heap_error(cx, error))?;
+    cx.heap.closure_shapes[cache] = Some(shape);
     Ok(())
 }
 
@@ -1446,39 +1432,7 @@ fn closure_properties(
     };
     let values = [length, name, instance.unwrap_or(Value::UNDEFINED)];
     let count = if instance.is_some() { 3 } else { 2 };
-    cx.heap
-        .unpend_closure(function, count)
-        .map_err(|error| error::heap_error(cx, error))?;
-    let function_prototype = cx.heap.prototype_of(function);
-    match cx.heap.closure_shapes[cache] {
-        Some(shape) if cx.heap.prototype_of_shape(shape) == function_prototype => {
-            cx.heap
-                .apply_closure_shape(function, shape, &values[..count as usize]);
-        }
-        _ => {
-            let heap = &mut *cx.heap;
-            let mut result = crate::builtins::define_name_length(
-                heap,
-                &names,
-                function,
-                name,
-                unit.length.into(),
-            );
-            if let (Ok(()), Some(instance)) = (result, instance) {
-                result = heap.add_property(
-                    function,
-                    Names::key(names.prototype),
-                    PropertyFlags::data(true, false, false),
-                    instance,
-                );
-            }
-            result.map_err(|error| error::heap_error(cx, error))?;
-            if !cx.heap.is_dictionary(function) {
-                cx.heap.closure_shapes[cache] = Some(cx.heap.shape_of(function));
-            }
-        }
-    }
-    Ok(())
+    unpend(cx, function, cache, &values[..count])
 }
 
 /// A closure for child `index` of `root`'s unit whose captures are all of
@@ -1543,7 +1497,7 @@ fn construct_receiver(
     constructor: ObjectId,
     new_target: Value,
     this_slots: u16,
-    site: Option<usize>,
+    site: Option<IcSite>,
 ) -> Result<Value, Throw> {
     let Some(site) = site else {
         if new_target != Value::object(constructor) {
@@ -1558,7 +1512,7 @@ fn construct_receiver(
         let prototype = property::get_value(cx, constructor, Names::key(names.prototype))?;
         return alloc_receiver(cx, prototype, u32::from(this_slots));
     };
-    let entry = cx.heap.ics.entries[site];
+    let entry = cx.heap.ics.entries[site.index];
     let heap = &*cx.heap;
     let shape = heap.shape_of(constructor).index();
     let (prototype, slots) = if shape == entry.w0 {
@@ -1585,12 +1539,12 @@ fn construct_receiver(
                     w2: slots,
                     w3: NONE,
                 };
-                let filled = cx.heap.ics.record(site, fill);
-                cx.heap.ics.count_miss(site, filled);
+                let filled = cx.heap.ics.record(site.index, fill);
+                cx.heap.count_ic_miss(site, IcKind::Construct, filled);
                 (prototype, slots)
             }
             _ => {
-                cx.heap.ics.count_miss(site, false);
+                cx.heap.count_ic_miss(site, IcKind::Construct, false);
                 (property::get_value(cx, constructor, key)?, slots)
             }
         }
@@ -1648,7 +1602,7 @@ fn learn_receiver_size(cx: &mut Cx<'_>, done: &Frame) {
     if insn.op != Opcode::New {
         return;
     }
-    let site = unit.ic_base.get() as usize + insn.imm as usize;
+    let site = unit.active_ic_base() + insn.imm as usize;
     let mut entry = cx.heap.ics.entries[site];
     if !entry.is_filled() || cx.heap.is_dictionary(receiver) {
         return;
@@ -1665,7 +1619,7 @@ fn learn_receiver_size(cx: &mut Cx<'_>, done: &Frame) {
 /// lexical binding in the TDZ throws and is not cached; anything else (an
 /// accessor, a global found on `%Object.prototype%`) is read uncached.
 #[inline(never)]
-fn get_global(cx: &mut Cx<'_>, insn: Insn, key: PropertyKey, site: usize) -> Result<Value, Throw> {
+fn get_global(cx: &mut Cx<'_>, insn: Insn, key: PropertyKey, site: IcSite) -> Result<Value, Throw> {
     let global = cx.realm.global();
     let lexical = cx.realm.intrinsic(Intrinsic::GlobalLexical);
     let heap = &*cx.heap;
@@ -1675,7 +1629,7 @@ fn get_global(cx: &mut Cx<'_>, insn: Insn, key: PropertyKey, site: usize) -> Res
         {
             let value = heap.get_slot(holder, slot);
             if value.is_empty() {
-                cx.heap.ics.count_miss(site, false);
+                cx.heap.count_ic_miss(site, IcKind::Global, false);
                 return Err(key_error(
                     cx,
                     ErrorKind::Reference,
@@ -1685,12 +1639,13 @@ fn get_global(cx: &mut Cx<'_>, insn: Insn, key: PropertyKey, site: usize) -> Res
                 ));
             }
             let entry = global_entry(heap, holder, slot, property);
-            let filled = insn.site() != Some(GLOBAL_NO_SITE) && cx.heap.ics.record(site, entry);
-            cx.heap.ics.count_miss(site, filled);
+            let filled =
+                insn.site() != Some(GLOBAL_NO_SITE) && cx.heap.ics.record(site.index, entry);
+            cx.heap.count_ic_miss(site, IcKind::Global, filled);
             return Ok(value);
         }
     }
-    cx.heap.ics.count_miss(site, false);
+    cx.heap.count_ic_miss(site, IcKind::Global, false);
     match property::lookup(cx.heap, &cx.realm.names, global, key) {
         property::Lookup::Hit(found) => property::value_of(cx, Some(found), Value::object(global)),
         property::Lookup::Exotic(holder) => {
@@ -1729,13 +1684,13 @@ fn set_global(
     key: PropertyKey,
     value: Value,
     strict: bool,
-    site: usize,
+    site: IcSite,
 ) -> Result<(), Throw> {
     let global = cx.realm.global();
     let lexical = cx.realm.intrinsic(Intrinsic::GlobalLexical);
     if let Some((slot, property)) = cx.heap.lookup_own(lexical, key) {
         if cx.heap.get_slot(lexical, slot).is_empty() {
-            cx.heap.ics.count_miss(site, false);
+            cx.heap.count_ic_miss(site, IcKind::Global, false);
             return Err(key_error(
                 cx,
                 ErrorKind::Reference,
@@ -1745,13 +1700,13 @@ fn set_global(
             ));
         }
         if !property.has(PropertyFlags::WRITABLE) {
-            cx.heap.ics.count_miss(site, false);
+            cx.heap.count_ic_miss(site, IcKind::Global, false);
             return Err(key_error(cx, ErrorKind::Type, key, "'", "' is read-only"));
         }
         cx.heap.set_slot(lexical, slot, value);
         let entry = global_entry(cx.heap, lexical, slot, property);
-        let filled = insn.site() != Some(GLOBAL_NO_SITE) && cx.heap.ics.record(site, entry);
-        cx.heap.ics.count_miss(site, filled);
+        let filled = insn.site() != Some(GLOBAL_NO_SITE) && cx.heap.ics.record(site.index, entry);
+        cx.heap.count_ic_miss(site, IcKind::Global, filled);
         return Ok(());
     }
     if strict && !property::has(cx, global, key)? {
@@ -1772,11 +1727,11 @@ fn set_global(
                 && !property.has(PropertyFlags::ACCESSOR) =>
         {
             let entry = global_entry(heap, global, slot, property);
-            heap.ics.record(site, entry)
+            heap.ics.record(site.index, entry)
         }
         _ => false,
     };
-    heap.ics.count_miss(site, filled);
+    heap.count_ic_miss(site, IcKind::Global, filled);
     Ok(())
 }
 
@@ -1997,7 +1952,7 @@ pub(super) fn run_throwing(cx: &mut Cx<'_>, pc: usize, thrown: Value) -> Result<
     let unit = cx.unit(frame.unit);
     let at = pc.saturating_sub(1);
     if let Some(handler) = unit
-        .handlers
+        .handlers()
         .iter()
         .find(|handler| handler.start as usize <= at && at < handler.end as usize)
         .filter(|_| error::catchable(cx))
@@ -2034,7 +1989,7 @@ fn invoke<'a, const CONSTRUCT: bool, const TAIL: bool>(
     mut argc: usize,
     pc: usize,
     dst: u8,
-    site: Option<usize>,
+    site: Option<IcSite>,
 ) -> Called<'a> {
     let base = frame.base as usize;
     let mut via = 0;
@@ -2136,7 +2091,10 @@ fn special_call<'a>(
             } else {
                 (
                     insn.c as usize,
-                    Some(unit.ic_base.get() as usize + insn.imm as usize),
+                    Some(IcSite::before(
+                        unit.active_ic_base() + insn.imm as usize,
+                        pc,
+                    )),
                 )
             };
             invoke::<true, false>(
@@ -2245,7 +2203,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
     set_unit!(entry.unit);
     let mut code: &[Insn] = &unit.code;
     let mut base = entry.base as usize;
-    let mut ic_base = unit.ic_base.get() as usize;
+    let mut ic_base = unit.active_ic_base();
     let mut pc = start;
 
     macro_rules! window {
@@ -2272,7 +2230,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
             set_unit!(caller.unit);
             code = &unit.code;
             base = caller.base as usize;
-            ic_base = unit.ic_base.get() as usize;
+            ic_base = unit.active_ic_base();
             raise_top(cx, frame_end(&caller, unit));
         }};
     }
@@ -2352,7 +2310,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     code = &unit.code;
                     base = $next_frame.base as usize;
 
-                    ic_base = unit.ic_base.get() as usize;
+                    ic_base = unit.active_ic_base();
                     pc = 0;
                     regs = window!();
                     continue $dispatch;
@@ -2770,7 +2728,17 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             continue 'dispatch;
                         }
                         let fill = insn.c != FIELD_NO_SITE;
-                        write!('dispatch, insn.a, property::get_cached(cx, object, unit.key(insn), site, fill))
+                        write!(
+                            'dispatch,
+                            insn.a,
+                            property::get_cached(
+                                cx,
+                                object,
+                                unit.key(insn),
+                                IcSite::before(site, pc),
+                                fill
+                            )
+                        )
                     }
                     Opcode::SetField => {
                         let insn = *insn;
@@ -2796,7 +2764,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             unit.key(insn),
                             value,
                             unit.has(flags::STRICT),
-                            site,
+                            IcSite::before(site, pc),
                             fill,
                         )
                     }
@@ -2912,7 +2880,11 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             cx.heap.ics.count_hit(IcKind::Global);
                             continue 'dispatch;
                         }
-                        write!('dispatch, insn.a, get_global(cx, *insn, unit.key(*insn), site))
+                        write!(
+                            'dispatch,
+                            insn.a,
+                            get_global(cx, *insn, unit.key(*insn), IcSite::before(site, pc))
+                        )
                     }
                     Opcode::SetGlobal => {
                         let value = reg!(insn.a);
@@ -2932,7 +2904,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             unit.key(*insn),
                             value,
                             unit.has(flags::STRICT),
-                            site,
+                            IcSite::before(site, pc),
                         )
                     }
                     Opcode::DefineGlobal => {
@@ -3190,7 +3162,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                                                 code = &unit.code;
                                                 base = next_frame.base as usize;
 
-                                                ic_base = unit.ic_base.get() as usize;
+                                                ic_base = unit.active_ic_base();
                                                 pc = 0;
                                                 regs = window!();
                                                 continue 'dispatch;
@@ -3304,7 +3276,7 @@ fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Res
         let frame = top_frame(&cx.heap.vm.frames);
         let unit = cx.unit(frame.unit);
         if let Some(handler) = unit
-            .handlers
+            .handlers()
             .iter()
             .find(|handler| handler.start as usize <= at && at < handler.end as usize)
         {
@@ -3383,7 +3355,7 @@ fn new_object_literal(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<Va
         .alloc_object(ObjectKind::Ordinary, Some(prototype), count)
         .map_err(|error| error::heap_error(cx, error))?;
     // Allocation may collect and clear the weak shape. Read it afterwards.
-    let site = unit.ic_base.get() as usize + insn.c as usize;
+    let site = unit.active_ic_base() + insn.c as usize;
     let entry = cx.heap.ics.entry(site);
     if insn.c != FIELD_NO_SITE && entry.is_filled() {
         cx.heap.objects.get_mut(object.0).shape = ShapeId(entry.w0);
@@ -3688,7 +3660,7 @@ fn suspend_op(
             } else {
                 (InternalTag::Generator, Value::UNDEFINED)
             };
-            let record = suspend::new_record(cx, tag, prototype, frame.function, aux)?;
+            let record = suspend::new_record(cx, tag, prototype, frame, unit, aux)?;
             suspend::save_frame(cx, frame, unit, pc as u32, record, suspend::START);
             Ok(finish_return(cx, Value::object(record)))
         }
@@ -3701,7 +3673,8 @@ fn suspend_op(
                 cx,
                 InternalTag::AsyncFunction,
                 object_prototype,
-                frame.function,
+                frame,
+                unit,
                 Value::object(promise),
             );
             cx.heap.roots().pop_one();

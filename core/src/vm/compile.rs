@@ -272,20 +272,28 @@ impl<'a> Compiler<'a> {
         self.realm.intrinsic(intrinsic)
     }
 
-    /// Validates `unit` and publishes it (its cache entries are reserved
-    /// when it is first entered): into
-    /// the code store before the program runs (its key atoms pinned), into
+    /// Validates `unit` and publishes it with its cache entries: into the
+    /// code store before the program runs (its key atoms pinned), into
     /// the heap (pinned until the compilation ends, its bytes charged to the
     /// collection trigger) while it runs. Its children must be published
-    /// first.
+    /// first. A cap check may collect before the unit is installed.
     pub fn publish(&mut self, unit: CodeUnit) -> Result<CodeUnitId, ValidateError> {
         validate::validate(&unit, &|id| self.units().lookup(id))?;
-        Ok(self.publish_validated(unit))
+        self.publish_validated(unit, false)
+            .map_err(|_| ValidateError {
+                at: None,
+                kind: validate::ValidateErrorKind::OutOfMemory,
+            })
     }
 
     /// [`Compiler::publish`] of a unit the validator already passed (an
-    /// image's, checked against the image's own units).
-    fn publish_validated(&mut self, unit: CodeUnit) -> CodeUnitId {
+    /// image's, checked against the image's own units). With `defer` its
+    /// cache entries wait for its first entry.
+    fn publish_validated(
+        &mut self,
+        mut unit: CodeUnit,
+        defer: bool,
+    ) -> Result<CodeUnitId, HeapError> {
         // While shared, the store's overflow takes a bounded number of
         // units; past it the rest of the compilation is transient, its atoms
         // held for the heap's units rather than pinned.
@@ -295,6 +303,15 @@ impl<'a> Compiler<'a> {
             self.heap.set_atom_mode(AtomMode::Hold);
             self.code = Store::Shared(code);
         }
+        let dynamic = matches!(self.code, Store::Shared(_));
+        if dynamic {
+            // A transient clone needs its own code. Measure and trace that
+            // copy without retaining the image's atom table.
+            #[cfg(feature = "static-code")]
+            unit.own_code();
+            unit.atoms = unit.key_atoms();
+        }
+        self.heap.admit_code(&unit, dynamic, defer)?;
         match &mut self.code {
             // A static unit lives as long as the runtime, and so do its keys,
             // wherever they were interned. Pinning is idempotent, so a key
@@ -303,21 +320,17 @@ impl<'a> Compiler<'a> {
                 for atom in unit.key_atom_uses() {
                     self.heap.pin_atom(atom);
                 }
-                code.push_settled(unit)
+                Ok(code.push_settled(unit))
             }
             Store::Owned(code) => {
                 for atom in unit.key_atom_uses() {
                     self.heap.pin_atom(atom);
                 }
-                match code.push(unit) {
-                    Ok(id) => id,
-                    Err(_) => unreachable!("room in the code store"),
-                }
+                Ok(code.push(unit).expect("room in the code store"))
             }
             Store::Shared(_) => {
-                let (id, bytes) = self.heap.code.publish(unit);
-                self.heap.gc.allocated += bytes;
-                id
+                self.heap.gc.allocated = self.heap.gc.allocated.saturating_add(unit.bytes());
+                Ok(self.heap.code.publish(unit, &mut self.heap.gc.room))
             }
         }
     }
@@ -381,13 +394,6 @@ impl<'a> Compiler<'a> {
                 }
             })
             .collect();
-        // The root's function is made here; its children's when their
-        // closures are.
-        let root_unit = code.get(root);
-        if root_unit.ic_base.get() == crate::bytecode::IC_UNRESERVED {
-            self.heap.ics.reserve(&root_unit);
-        }
-        drop(root_unit);
         let prototype = self.realm.intrinsic(Intrinsic::FunctionPrototype);
         self.heap
             .alloc_bytecode_function(Some(prototype), None, &tree)
@@ -442,7 +448,8 @@ impl Compiler<'_> {
                     .map(|&child| ids[count - 1 - child as usize])
                     .collect();
                 loader.patch(self.heap, index, &mut unit, children)?;
-                ids.push(self.publish_validated(unit));
+                // The caches of a function that never runs take no room.
+                ids.push(self.publish_validated(unit, true)?);
             }
             let root = ids[count - 1];
             let mut tables = Vec::with_capacity(count);
@@ -722,7 +729,7 @@ pub(crate) fn function_source(cx: &Cx<'_>, function: ObjectId) -> Option<Vec<u16
     let bytecode = cx.heap.function_bytecode(function)?;
     let unit = cx.heap.bytecode_unit(bytecode);
     let unit = cx.unit(unit);
-    Some(wtf8_units(unit.source.as_ref()?))
+    Some(wtf8_units(unit.source()?))
 }
 
 /// The UTF-16 units of source `bytes` as QuickJS's `JS_NewStringLen` reads

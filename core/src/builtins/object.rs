@@ -222,7 +222,7 @@ pub(super) fn property_is_enumerable(cx: &mut Cx<'_>, site: CallSite) -> Result<
     let key = ops::to_property_key(cx, key)?;
     root(cx, key.to_value());
     let object = this_object(cx, &site)?;
-    let descriptor = internal::get_own_property(cx, object, key)?;
+    let descriptor = internal::get_own_attributes(cx, object, key)?;
     Ok(Value::bool(descriptor.is_some_and(|descriptor| {
         descriptor.enumerable == Some(true)
     })))
@@ -367,7 +367,7 @@ fn define_properties_from(
     for key in internal::own_property_keys(cx, properties)? {
         error::step(cx)?;
         root(cx, key.to_value());
-        let Some(own) = internal::get_own_property(cx, properties, key)? else {
+        let Some(own) = internal::get_own_attributes(cx, properties, key)? else {
             continue;
         };
         if own.enumerable != Some(true) {
@@ -430,7 +430,7 @@ fn enumerable_own(cx: &mut Cx<'_>, site: CallSite, kind: Enumerate) -> Result<Va
         if matches!(key.kind(), KeyKind::Symbol(_)) {
             continue;
         }
-        let Some(descriptor) = internal::get_own_property(cx, object, key)? else {
+        let Some(descriptor) = internal::get_own_attributes(cx, object, key)? else {
             continue;
         };
         if descriptor.enumerable != Some(true) {

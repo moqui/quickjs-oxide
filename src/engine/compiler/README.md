@@ -35,14 +35,26 @@ each function's metadata, its arguments, locals and closure variables with
 their sources, and its debug record (file name, pc-to-source table, source
 text). The stack depth becomes the register allocation (register 0 is `this`,
 then parameters, locals and one temporary per depth); captured bindings
-become cells, and the front end's `CloseLocal` (QuickJS's `close_loc`)
-becomes `CloseCell`. A
-function past the 256-register window keeps its further locals and deeper
+become cells. The front end's `CloseLocal` (QuickJS's `close_loc`) becomes
+`CloseCell` when the frame may need a fresh copy. At an ordinary lexical
+binding's last use, if no later edge can return to it, the lowering can
+clear the frame slot instead. Earlier closures keep their original cell.
+A function past the 256-register window keeps its further locals and deeper
 temporaries in a spill scope (the `register-stress` feature lowers every
 function that way, with two temporaries in registers, for the corpora).
 The lowering also checks the surface the core runs: a `with` statement is
 an early `SyntaxError`, and a direct `eval` runs as indirect `eval`, so the
 lowering compiles indirect eval code (deviation ledger, `TARGET-*`).
+
+For a captured lexical local, [cell placement](register/defer_cell.rs)
+can fold the entry allocation, TDZ reset and initial store into one
+`NewCell` at the initializer. A branch that skips the initializer then
+allocates no cell. The lowering requires a single initializer outside
+protected regions and loops, with no earlier read, write or capture and
+no jump into the range between initialization and the last use. A
+hoisted closure that captures the local before initialization still gets
+its original, initially empty cell. Existing images keep their original
+instructions until recompiled.
 
 compiler uses the exact source representation from source and the stack
 instruction and unlinked-record contracts from code. The lowering hands each unit to the core's

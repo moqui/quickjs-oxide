@@ -468,11 +468,16 @@ fn copy_elements(
     let (target_view, target_buffer) = typed::view(cx.heap, target);
     if source_view.kind == target_view.kind {
         let size = source_view.kind.size();
-        let bytes = typed::buffer(cx.heap, source_buffer)
-            .to_vec(source_view.byte_offset + from * size, count * size);
-        typed::buffer_mut(cx.heap, target_buffer)
-            .write(target_view.byte_offset + to * size, &bytes);
-        return Ok(());
+        let start = source_view.byte_offset + from * size;
+        let dest = target_view.byte_offset + to * size;
+        let source = typed::buffer(cx.heap, source_buffer);
+        // The original static bytes remain valid even if the destination
+        // is another view of this same buffer and the write materializes it.
+        if let Some(bytes) = source.static_bytes() {
+            return typed::write(cx, target_buffer, dest, &bytes[start..start + count * size]);
+        }
+        let bytes = source.to_vec(start, count * size);
+        return typed::write(cx, target_buffer, dest, &bytes);
     }
     let mut values = Vec::with_capacity(count);
     for index in 0..count {
@@ -495,21 +500,23 @@ fn from_buffer(
     offset: Value,
     length: Value,
 ) -> Result<ObjectId, Throw> {
-    let size = kind.size();
-    let offset = to_index(cx, offset)? as usize;
+    // ToIndex accepts values above usize::MAX on 32-bit devices. Keep
+    // offset and length wide until both fit the actual backing.
+    let size = kind.size() as u64;
+    let offset = to_index(cx, offset)?;
     if !offset.is_multiple_of(size) {
         return Err(error::range_error(cx, "invalid offset"));
     }
     let new_length = if length.is_undefined() {
         None
     } else {
-        Some(to_index(cx, length)? as usize)
+        Some(to_index(cx, length)?)
     };
     let record = typed::buffer(cx.heap, buffer);
     if record.detached {
         return Err(error::type_error(cx, "ArrayBuffer is detached"));
     }
-    let buffer_length = record.len();
+    let buffer_length = record.len() as u64;
     // `IsFixedLengthArrayBuffer`: a growable shared buffer is not.
     let fixed = record.max.is_none();
     let length = match new_length {
@@ -535,7 +542,14 @@ fn from_buffer(
             Some(length)
         }
     };
-    alloc_view(cx, kind, prototype, buffer, offset, length)
+    alloc_view(
+        cx,
+        kind,
+        prototype,
+        buffer,
+        offset as usize,
+        length.map(|len| len as usize),
+    )
 }
 
 macro_rules! constructors {
@@ -739,7 +753,7 @@ pub(super) fn copy_within(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thro
             .min(length.saturating_sub(from))
             .min(length.saturating_sub(to));
         if count > 0 {
-            typed::buffer_mut(cx.heap, buffer).copy_within(
+            typed::writable(cx, buffer)?.copy_within(
                 view.byte_offset + from * size,
                 view.byte_offset + to * size,
                 count * size,
@@ -868,7 +882,10 @@ pub(super) fn fill(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     error::work(cx, last.saturating_sub(first))?;
     let (view, buffer) = typed::view(cx.heap, object);
     let size = kind.size();
-    let store = typed::buffer_mut(cx.heap, buffer);
+    if first >= last {
+        return Ok(Value::object(object));
+    }
+    let store = typed::writable(cx, buffer)?;
     for index in first..last {
         store.write(view.byte_offset + index * size, &bytes[..size]);
     }
@@ -1060,7 +1077,10 @@ pub(super) fn reverse(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     error::work(cx, length)?;
     let (view, buffer) = typed::view(cx.heap, object);
     let size = view.kind.size();
-    let store = typed::buffer_mut(cx.heap, buffer);
+    if length < 2 {
+        return Ok(Value::object(object));
+    }
+    let store = typed::writable(cx, buffer)?;
     let (mut low, mut high) = (0, length);
     let mut a = [0u8; 8];
     let mut b = [0u8; 8];
@@ -1438,9 +1458,9 @@ fn read_written(cx: &mut Cx<'_>, read: usize, written: usize) -> Result<Value, T
     Ok(Value::object(object))
 }
 
-fn write_decoded(cx: &mut Cx<'_>, object: ObjectId, bytes: &[u8]) {
+fn write_decoded(cx: &mut Cx<'_>, object: ObjectId, bytes: &[u8]) -> Result<(), Throw> {
     let (view, buffer) = typed::view(cx.heap, object);
-    typed::buffer_mut(cx.heap, buffer).write(view.byte_offset, bytes);
+    typed::write(cx, buffer, view.byte_offset, bytes)
 }
 
 pub(super) fn set_from_base64(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
@@ -1455,7 +1475,7 @@ pub(super) fn set_from_base64(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, 
         return Err(error::type_error(cx, OUT_OF_BOUNDS));
     };
     let decoded = super::base64::decode_base64(&input, url, last, length);
-    write_decoded(cx, object, &decoded.bytes);
+    write_decoded(cx, object, &decoded.bytes)?;
     if let Some(message) = decoded.error {
         return Err(error::throw(cx, crate::ErrorKind::Syntax, message));
     }
@@ -1470,7 +1490,7 @@ pub(super) fn set_from_hex(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thr
         return Err(error::type_error(cx, OUT_OF_BOUNDS));
     };
     let decoded = super::base64::decode_hex(&input, length);
-    write_decoded(cx, object, &decoded.bytes);
+    write_decoded(cx, object, &decoded.bytes)?;
     if let Some(message) = decoded.error {
         return Err(error::throw(cx, crate::ErrorKind::Syntax, message));
     }

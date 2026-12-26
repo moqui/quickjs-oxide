@@ -16,7 +16,7 @@ use alloc::{
 };
 
 use super::error;
-use super::ic::{IcEntry, IcKind, STRING_RECEIVER_TAG};
+use super::ic::{IcEntry, IcKind, IcSite, STRING_RECEIVER_TAG};
 use super::{Cx, Throw};
 use crate::heap::Heap;
 use crate::heap::atom::{KeyKind, PropertyKey};
@@ -40,7 +40,7 @@ pub(crate) fn own(heap: &Heap, names: &Names, object: ObjectId, key: PropertyKey
     own_or_pending(heap, names, object, key).expect("a materialized property")
 }
 
-/// [`own`], or `Err(Pending)` for a pending closure's `AUTOINIT` property,
+/// [`own`], or `Err(Pending)` for an `AUTOINIT` property,
 /// whose value is not yet in its slot.
 #[inline]
 fn own_or_pending(
@@ -112,7 +112,8 @@ pub(crate) fn pending_value(
 
 /// The value of the own data property `key` at `slot` with `flags`, for
 /// the readers that work through a shared heap: a pending closure's `length`
-/// or `name` from its unit, its `prototype` as `undefined`.
+/// or `name` from its unit, its `prototype` and a deferred method as
+/// `undefined`. A shared heap cannot create a function.
 pub(crate) fn peek_data(
     heap: &Heap,
     units: crate::bytecode::Units<'_>,
@@ -122,12 +123,15 @@ pub(crate) fn peek_data(
     (slot, flags): (u32, PropertyFlags),
 ) -> Value {
     if flags.has(PropertyFlags::AUTOINIT) {
+        if heap.is_dictionary(object) {
+            return Value::UNDEFINED;
+        }
         return pending_value(heap, units, names, object, key).unwrap_or(Value::UNDEFINED);
     }
     heap.get_slot(object, slot)
 }
 
-/// A pending closure property met by a heap-only lookup.
+/// A pending property met by a heap-only lookup.
 #[derive(Debug)]
 struct Pending;
 
@@ -145,9 +149,8 @@ fn slot_value(heap: &Heap, object: ObjectId, slot: u32, property: PropertyFlags)
 pub(crate) enum Lookup {
     Hit(Found),
     Miss,
-    /// The walk met an exotic object, or a pending closure property: the
-    /// lookup continues through `vm::object`'s internal methods from this
-    /// holder, which materialize the closure.
+    /// The walk met an exotic object or a pending property. Continue
+    /// through `vm::object`'s internal methods from this holder.
     Exotic(ObjectId),
 }
 
@@ -303,10 +306,10 @@ pub(crate) fn get_cached(
     cx: &mut Cx<'_>,
     receiver: Value,
     key: PropertyKey,
-    site: usize,
+    site: IcSite,
     fill: bool,
 ) -> Result<Value, Throw> {
-    if cx.heap.ics.is_megamorphic(site)
+    if cx.heap.ics.is_megamorphic(site.index)
         && let Some(object) = receiver.as_object()
     {
         let shape = cx.heap.shape_of(object).index();
@@ -326,7 +329,7 @@ pub(crate) fn get_cached(
             }
         }
     }
-    if let Some(row) = cx.heap.ics.poly_row(site) {
+    if let Some(row) = cx.heap.ics.poly_row(site.index) {
         let heap = &*cx.heap;
         for &entry in row {
             let hit = super::ic::get_hit(
@@ -339,7 +342,7 @@ pub(crate) fn get_cached(
             );
             if let Some(value) = hit {
                 cx.heap.ics.count_poly_hit(IcKind::Get);
-                cx.heap.ics.promote(site, entry);
+                cx.heap.ics.promote(site.index, entry);
                 return Ok(value);
             }
         }
@@ -363,8 +366,8 @@ pub(crate) fn get_cached(
                 w0: super::ic::LENGTH_TAG,
                 ..IcEntry::EMPTY
             };
-            let filled = cx.heap.ics.record(site, entry);
-            cx.heap.ics.count_miss(site, filled);
+            let filled = cx.heap.record_field(site.index, entry);
+            cx.heap.count_ic_miss(site, IcKind::Get, filled);
             return Ok(length_value(length as u32));
         }
     }
@@ -374,7 +377,7 @@ pub(crate) fn get_cached(
         }
         Kind::String if fill && named => (cx.realm.intrinsic(Intrinsic::StringPrototype), true),
         _ => {
-            cx.heap.ics.count_miss(site, false);
+            cx.heap.count_ic_miss(site, IcKind::Get, false);
             return get(cx, receiver, key);
         }
     };
@@ -383,7 +386,7 @@ pub(crate) fn get_cached(
     let mut pending = false;
     let walked = loop {
         if heap.object_kind(holder).is_exotic() {
-            cx.heap.ics.count_miss(site, false);
+            cx.heap.count_ic_miss(site, IcKind::Get, false);
             return get(cx, receiver, key);
         }
         if !named && heap.object_kind(holder) == ObjectKind::Array {
@@ -411,18 +414,19 @@ pub(crate) fn get_cached(
         }
     };
     if pending {
-        // A pending closure's first read of one of its properties reads the
-        // materialized slot; the entry fills on a later read of a function
-        // already materialized.
-        cx.heap.ics.count_miss(site, false);
-        super::object::materialize(cx, holder)?;
-        let (slot, _) = cx.heap.lookup_own(holder, key).expect("a closure property");
+        // Only fill on a later read, once the slot holds its final value.
+        cx.heap.count_ic_miss(site, IcKind::Get, false);
+        super::object::materialize_value(cx, holder, key)?;
+        let (slot, _) = cx
+            .heap
+            .lookup_own(holder, key)
+            .expect("a materialized property");
         return Ok(cx.heap.get_slot(holder, slot));
     }
     let slot = match walked {
         Ok(slot) => slot,
         Err(found) => {
-            cx.heap.ics.count_miss(site, false);
+            cx.heap.count_ic_miss(site, IcKind::Get, false);
             return value_of(cx, found, receiver);
         }
     };
@@ -456,14 +460,13 @@ pub(crate) fn get_cached(
             w2: slot,
             w3: cell.index(),
         };
-        if heap.ics.is_megamorphic(site) && !string {
-            heap.ics.record_mega(key.raw(), fill);
-            filled = true;
+        if heap.ics.is_megamorphic(site.index) && !string {
+            filled = heap.record_mega(key.raw(), fill);
         } else {
-            filled = heap.ics.record(site, fill);
+            filled = heap.record_field(site.index, fill);
         }
     }
-    heap.ics.count_miss(site, filled);
+    heap.count_ic_miss(site, IcKind::Get, filled);
     Ok(heap.get_slot(holder, slot))
 }
 
@@ -479,10 +482,10 @@ pub(crate) fn set_cached(
     key: PropertyKey,
     value: Value,
     strict: bool,
-    site: usize,
+    site: IcSite,
     fill: bool,
 ) -> Result<(), Throw> {
-    if let Some(row) = cx.heap.ics.poly_row(site) {
+    if let Some(row) = cx.heap.ics.poly_row(site.index) {
         let row = *row;
         let heap = &mut *cx.heap;
         for entry in row {
@@ -495,7 +498,7 @@ pub(crate) fn set_cached(
                 value,
             ) {
                 heap.ics.count_poly_hit(IcKind::Set);
-                heap.ics.promote(site, entry);
+                heap.ics.promote(site.index, entry);
                 return Ok(());
             }
         }
@@ -512,7 +515,7 @@ pub(crate) fn set_cached(
         .as_object()
         .filter(|&object| cacheable && !cx.heap.object_kind(object).is_exotic())
     else {
-        cx.heap.ics.count_miss(site, false);
+        cx.heap.count_ic_miss(site, IcKind::Set, false);
         return set(cx, receiver, key, value, strict);
     };
     let heap = &*cx.heap;
@@ -563,8 +566,8 @@ pub(crate) fn set_cached(
         _ => None,
     };
     let heap = &mut *cx.heap;
-    let filled = entry.is_some_and(|entry| heap.ics.record(site, entry));
-    heap.ics.count_miss(site, filled);
+    let filled = entry.is_some_and(|entry| heap.record_field(site.index, entry));
+    heap.count_ic_miss(site, IcKind::Set, filled);
     Ok(())
 }
 
@@ -803,8 +806,8 @@ pub(crate) fn set_on(
     add(cx, object, key, value, strict)
 }
 
-/// [`set_on`] of a pending closure property. A write of `prototype` before
-/// any read stores the value without creating the default object.
+/// [`set_on`] of a pending property. A write of a deferred method or a
+/// closure's `prototype` needs no default object.
 #[cold]
 #[inline(never)]
 fn set_pending(
@@ -814,6 +817,17 @@ fn set_pending(
     value: Value,
     strict: bool,
 ) -> Result<(), Throw> {
+    if cx.heap.is_dictionary(object) {
+        return cx
+            .heap
+            .reshape_property(
+                object,
+                key,
+                PropertyFlags::data(true, false, true),
+                [value, Value::UNDEFINED],
+            )
+            .map_err(|err| error::heap_error(cx, err));
+    }
     if key == Names::key(cx.realm.names.prototype)
         && cx
             .heap
@@ -1311,7 +1325,7 @@ fn fast_array_count(cx: &Cx<'_>, object: ObjectId) -> Option<u32> {
     let kind = heap.object_kind(object);
     if !matches!(kind, ObjectKind::Array | ObjectKind::Arguments)
         || heap.header(object).has(crate::heap::object::flags::SPARSE)
-        || heap.holey.contains(&object.0)
+        || heap.holey.contains_key(&object.0)
     {
         return None;
     }

@@ -237,14 +237,6 @@ impl Joined {
         }
     }
 
-    /// `count` copies of the Latin-1 unit `byte`.
-    pub(crate) fn push_byte_run(&mut self, byte: u8, count: usize) {
-        match self {
-            Joined::Bytes(bytes) => bytes.resize(bytes.len() + count, byte),
-            Joined::Units(units) => units.resize(units.len() + count, u16::from(byte)),
-        }
-    }
-
     pub(crate) fn push_units(&mut self, part: &[u16]) {
         if let Joined::Bytes(bytes) = self
             && part.iter().all(|&unit| unit <= 0xFF)

@@ -7,7 +7,8 @@ use oxide_core::bytecode::{CodeBuilder, Opcode, flags};
 use oxide_core::heap::gc::HeapLimits;
 use oxide_core::vm::ic::{IcEntry, LENGTH_TAG, STRING_RECEIVER_TAG};
 use oxide_core::{
-    Handle, Intrinsic, ObjectId, ObjectKind, PropertyFlags, PropertyKey, Runtime, Value,
+    Handle, Intrinsic, ObjectId, ObjectKind, PropertyFlags, PropertyKey, Runtime, RuntimeConfig,
+    Value,
 };
 
 /// A runtime and a held function `(o) => o[key]` read through one
@@ -19,13 +20,17 @@ struct Reader {
 }
 
 impl Reader {
-    /// The cache site, reserved when the function first runs.
+    /// The unit's one cache site.
     fn site(&self) -> usize {
-        self.runtime.code().get(self.unit).ic_base.get() as usize
+        self.runtime.code().get(self.unit).ic_base().unwrap() as usize
     }
 
     fn new(name: &str) -> Reader {
-        let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
+        Self::with_config(name, RuntimeConfig::default())
+    }
+
+    fn with_config(name: &str, config: RuntimeConfig) -> Reader {
+        let mut runtime = Runtime::with_config(config).unwrap();
         let key = key(&mut runtime, name);
         let mut builder = CodeBuilder::new();
         builder.ab_key(Opcode::GetField, 2, 1, key);
@@ -53,11 +58,7 @@ impl Reader {
             .unwrap()
     }
 
-    /// The site's entry; empty before the function first runs.
     fn entry(&self) -> IcEntry {
-        if self.runtime.code().get(self.unit).ic_base.get() == oxide_core::bytecode::IC_UNRESERVED {
-            return IcEntry::EMPTY;
-        }
         self.runtime.heap().ics().entry(self.site())
     }
 
@@ -129,6 +130,93 @@ fn an_own_read_fills_and_then_hits() {
         .set_slot(object, slot, Value::int32(5));
     assert_eq!(reader.read(Value::object(object)), Value::int32(5));
     assert_eq!(reader.entry(), filled);
+}
+
+#[test]
+fn a_full_heap_can_read_a_different_shape_without_growing_the_cache() {
+    let mut reader = Reader::new("x");
+    let first = reader.object(None);
+    reader.add(first, "x", 1);
+    let second = reader.object(None);
+    reader.add(second, "other", 3);
+    reader.add(second, "x", 2);
+    assert_eq!(reader.read(Value::object(first)), Value::int32(1));
+    reader.runtime.run_gc();
+    let cap = reader.runtime.heap().bytes();
+    let caches = reader.runtime.heap().ics().bytes();
+    reader.runtime.heap_mut().gc_mut().limits.max_bytes = cap;
+    assert_eq!(reader.read(Value::object(second)), Value::int32(2));
+    assert_eq!(reader.runtime.heap().ics().bytes(), caches);
+    assert!(reader.runtime.heap().bytes() <= cap);
+    reader.runtime.heap_mut().gc_mut().limits = HeapLimits::default();
+    assert_eq!(reader.read(Value::object(second)), Value::int32(2));
+    assert_eq!(reader.read(Value::object(first)), Value::int32(1));
+    assert_eq!(reader.entries().len(), 2);
+}
+
+/// Advance one site past its polymorphic row, before its first shared fill.
+fn megamorphic_reader(config: RuntimeConfig, count: usize) -> (Reader, Vec<Value>) {
+    use oxide_core::vm::ic::{MEGA_TAG, POLY};
+    let mut reader = Reader::with_config("x", config);
+    let objects: Vec<_> = (0..count)
+        .map(|index| {
+            let object = reader.object(None);
+            reader.add(object, &format!("p{index}"), 0);
+            reader.add(object, "x", index as i32);
+            Value::object(object)
+        })
+        .collect();
+    let initial = reader.runtime.heap().ics().bytes();
+    assert_eq!(reader.read(objects[0]), Value::int32(0));
+    assert_eq!(reader.runtime.heap().ics().bytes(), initial);
+    for (index, &object) in objects[..POLY].iter().enumerate().skip(1) {
+        assert_eq!(reader.read(object), Value::int32(index as i32));
+    }
+    let poly = reader.runtime.heap().ics().bytes();
+    assert_eq!(reader.read(objects[POLY]), Value::int32(POLY as i32));
+    assert_eq!(reader.entry().w0, MEGA_TAG);
+    assert_eq!(reader.runtime.heap().ics().bytes(), poly);
+    (reader, objects)
+}
+
+#[test]
+fn a_megamorphic_read_can_skip_the_shared_table_at_the_cap() {
+    use oxide_core::vm::ic::POLY;
+    for (config, bytes) in [
+        (RuntimeConfig::default(), 96 * 1024),
+        (RuntimeConfig::low_memory(), 6 * 1024),
+    ] {
+        let (mut reader, objects) = megamorphic_reader(config, POLY + 2);
+        let cap = reader.runtime.heap().bytes();
+        let caches = reader.runtime.heap().ics().bytes();
+        let last = objects[POLY + 1];
+        reader.runtime.heap_mut().gc_mut().limits.max_bytes = cap;
+        assert_eq!(reader.read(last), Value::int32(POLY as i32 + 1));
+        assert!(reader.runtime.heap().bytes() <= cap);
+        assert_eq!(reader.runtime.heap().ics().bytes(), caches);
+        reader.runtime.heap_mut().gc_mut().limits.max_bytes = cap + bytes;
+        assert_eq!(reader.read(last), Value::int32(POLY as i32 + 1));
+        assert_eq!(reader.runtime.heap().ics().bytes(), caches + bytes);
+        assert!(reader.runtime.heap().bytes() <= cap + bytes);
+        assert_eq!(reader.read(last), Value::int32(POLY as i32 + 1));
+    }
+}
+
+#[test]
+fn compact_megamorphic_reads_grow_only_when_the_next_step_fits() {
+    let (mut reader, objects) = megamorphic_reader(RuntimeConfig::low_memory(), 384);
+    reader.runtime.run_gc();
+    let cap = reader.runtime.heap().bytes();
+    let caches = reader.runtime.heap().ics().bytes();
+    for bytes in [6 * 1024, 12 * 1024] {
+        reader.runtime.heap_mut().gc_mut().limits.max_bytes = cap + bytes;
+        for (index, &object) in objects.iter().enumerate() {
+            assert_eq!(reader.read(object), Value::int32(index as i32));
+        }
+        let heap = reader.runtime.heap();
+        assert_eq!(heap.ics().bytes(), caches + bytes);
+        assert!(heap.bytes() <= cap + bytes);
+    }
 }
 
 #[test]
@@ -464,4 +552,99 @@ fn a_dictionary_prototype_is_a_cacheable_holder() {
     assert_eq!(reader.read(Value::object(object)), Value::UNDEFINED);
     reader.add(top, "x", 3);
     assert_eq!(reader.read(Value::object(object)), Value::int32(3));
+}
+
+/// Global accesses past the first 65,535 sites share `GLOBAL_NO_SITE`
+/// (uncached), and each instruction accounts for its own misses rather than
+/// inheriting the shared slot's total.
+#[test]
+fn shared_global_site_attributes_misses_per_instruction() {
+    use oxide_core::vm::ic::{GLOBAL_NO_SITE, IcKind};
+
+    let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
+    let global = runtime.global_object();
+    let pinned = |rt: &mut Runtime, name: &str| {
+        PropertyKey::atom(rt.heap_mut().intern_pinned(name).unwrap())
+    };
+    let filler = pinned(&mut runtime, "g_fill");
+    let hot = pinned(&mut runtime, "g_hot");
+    let once = pinned(&mut runtime, "g_once");
+    let never = pinned(&mut runtime, "g_never");
+    for (k, v) in [(hot, 10), (once, 20), (never, 30)] {
+        runtime
+            .heap_mut()
+            .add_property(global, k, PropertyFlags::DEFAULT, Value::int32(v))
+            .unwrap();
+    }
+
+    let mut builder = CodeBuilder::new();
+    // Skip the first 65,535 global sites so the test runs only the shared tail.
+    let tail_start = GLOBAL_NO_SITE + 1;
+    builder.jump(Opcode::Jmp, tail_start);
+    for _ in 0..GLOBAL_NO_SITE {
+        builder.a_key(Opcode::GetGlobal, 2, filler);
+    }
+    // Loop `g_hot` 4 times: r1 = 4; loop: r2 = g_hot; r1 -= 1; if r1 != 0 goto loop.
+    assert_eq!(builder.pc(), tail_start);
+    builder.a_int(Opcode::LoadInt, 1, 4);
+    let pc_hot = builder.a_key(Opcode::GetGlobal, 2, hot);
+    builder.ab_int(Opcode::SubI, 1, 1, 1);
+    builder.a_jump(Opcode::JTrue, 1, pc_hot);
+    // Execute `g_once` once as a write, and skip `g_never`.
+    let pc_once = builder.a_key(Opcode::SetGlobal, 2, once);
+    let skip_end = pc_once + 3;
+    builder.jump(Opcode::Jmp, skip_end);
+    let pc_never = builder.a_key(Opcode::GetGlobal, 2, never);
+    assert_eq!(builder.pc(), skip_end);
+    builder.a(Opcode::Return, 2);
+
+    let unit = builder.finish(UnitLayout {
+        register_count: 3,
+        flags: flags::STRICT,
+        name: "many_globals".into(),
+        ..UnitLayout::default()
+    });
+    assert_eq!(unit.code[pc_hot as usize].site(), Some(GLOBAL_NO_SITE));
+    assert_eq!(unit.code[pc_once as usize].site(), Some(GLOBAL_NO_SITE));
+    assert_eq!(unit.code[pc_never as usize].site(), Some(GLOBAL_NO_SITE));
+
+    let unit_id = runtime.publish(unit).unwrap();
+    let function = runtime.instantiate(unit_id, &[&[]]).unwrap();
+    let handle = runtime.hold(Value::object(function));
+    let result = runtime
+        .call(runtime.held(handle), Value::UNDEFINED, &[])
+        .unwrap();
+    assert_eq!(result, Value::int32(10));
+    let base = runtime.code().get(unit_id).ic_base().unwrap() as usize;
+    assert!(
+        runtime
+            .heap()
+            .ics()
+            .entry(base + GLOBAL_NO_SITE as usize)
+            .is_empty(),
+        "GLOBAL_NO_SITE stays uncached"
+    );
+
+    if let Some(stats) = runtime.heap().ics().stats() {
+        assert_eq!(stats.misses_at(unit_id, pc_hot), 4);
+        assert_eq!(stats.misses_at(unit_id, pc_once), 1);
+        assert_eq!(stats.misses_at(unit_id, pc_never), 0);
+        assert_eq!(stats.unfilled[IcKind::Global as usize], 5);
+    }
+    if let Some(report) = runtime.ic_report(10) {
+        let hot_line = format!("         4 misses  many_globals @{pc_hot} GetGlobal g_hot");
+        let once_line = format!("         1 misses  many_globals @{pc_once} SetGlobal g_once");
+        let hot_pos = report
+            .find(&hot_line)
+            .unwrap_or_else(|| panic!("missing hot line in:\n{report}"));
+        let once_pos = report
+            .find(&once_line)
+            .unwrap_or_else(|| panic!("missing once line in:\n{report}"));
+        assert!(hot_pos < once_pos, "hot should rank before once:\n{report}");
+        assert!(
+            !report.contains("g_never"),
+            "unexecuted shared global site should not appear:\n{report}"
+        );
+    }
+    runtime.release(handle);
 }

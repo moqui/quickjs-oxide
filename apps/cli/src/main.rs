@@ -48,7 +48,9 @@ usage: qjs [options] [file [args]]
   -v, --version         show version and compatibility target
 memory and measurement:
       --compact-growth  grow heap storage in smaller steps
-      --low-memory      compact growth, 128 KiB budget floor and 0.5 GC growth
+      --low-memory      lazy builtins, compact growth, 128 KiB floor and 0.5 GC growth
+      --lazy-builtins   create deferred builtin methods on first read
+      --no-lazy-builtins create builtin methods at startup even with --low-memory
       --heap-cap-mib N  cap the heap at N MiB
       --heap-cap-kib N  cap the heap at N KiB
       --min-heap-mib N  reserved heap budget floor in MiB (default 1)
@@ -95,6 +97,7 @@ struct Options {
     dump_unhandled_rejection: bool,
     std: bool,
     low_memory: bool,
+    lazy_builtins: Option<bool>,
     compact_growth: bool,
     heap_cap: Option<usize>,
     min_heap: Option<usize>,
@@ -118,6 +121,7 @@ impl Options {
         };
         // Explicit options win regardless of their order on the command line.
         config.compact_growth |= self.compact_growth;
+        config.lazy_builtins = self.lazy_builtins.unwrap_or(config.lazy_builtins);
         let options = &mut config.options;
         options.heap.max_bytes = self.heap_cap.unwrap_or(options.heap.max_bytes);
         options.min_heap = self.min_heap.unwrap_or(options.min_heap);
@@ -200,6 +204,8 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
             }
             "--cannot-block" => options.cannot_block = true,
             "--low-memory" => options.low_memory = true,
+            "--lazy-builtins" => options.lazy_builtins = Some(true),
+            "--no-lazy-builtins" => options.lazy_builtins = Some(false),
             "--compact-growth" => options.compact_growth = true,
             "--heap-cap-mib" | "--heap-cap-kib" | "--min-heap-mib" | "--min-heap-kib" => {
                 let size: usize = parse_count(&option, args.get(index))?;

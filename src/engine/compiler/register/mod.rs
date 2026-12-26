@@ -19,10 +19,13 @@
 //!
 //! Bindings captured by an inner function live in cells (one-slot heap
 //! objects): the binding's register holds the cell, a closure holds the cells
-//! it captures, and `CloseLocal` replaces the frame's cell with a fresh copy,
-//! as QuickJS's `close_loc` detaches a variable reference.
+//! it captures, and `CloseLocal` detaches the frame from that cell. Only a
+//! frame that may use the binding again needs a fresh copy.
 
 mod analysis;
+mod defer_cell;
+#[cfg(test)]
+mod defer_cell_tests;
 #[cfg(test)]
 mod ic_tests;
 #[cfg(test)]
@@ -31,6 +34,10 @@ pub(crate) mod run_tests;
 mod tests;
 #[cfg(test)]
 mod window_tests;
+
+mod dead_close;
+#[cfg(test)]
+mod dead_close_tests;
 
 use oxide_core::{FxHashMap, FxHashSet};
 use std::fmt;
@@ -44,6 +51,7 @@ use oxide_core::vm::compile::Compiler;
 use oxide_core::{HeapError, ObjectId, PropertyKey, Runtime, StringId, Value as CoreValue};
 
 use self::analysis::{Analysis, analyze_into};
+use self::defer_cell::DeferredCells;
 use crate::engine::code::bytecode::{
     ApplyKind, ArgumentsKind, DefineMethodKind, Instruction, IteratorCallKind, PrivateNameSource,
 };
@@ -94,7 +102,11 @@ impl From<HeapError> for LowerError {
 
 impl From<ValidateError> for LowerError {
     fn from(error: ValidateError) -> Self {
-        LowerError::Invalid(error)
+        if error.kind == oxide_core::bytecode::ValidateErrorKind::OutOfMemory {
+            LowerError::Heap(HeapError::OutOfMemory)
+        } else {
+            LowerError::Invalid(error)
+        }
     }
 }
 
@@ -857,6 +869,7 @@ struct Lowerer<'a, 'c> {
     layout: Layout,
     captured_arguments: Vec<bool>,
     captured_locals: Vec<bool>,
+    deferred_cells: DeferredCells,
     /// Register PC of each stack PC that starts a label.
     labels: Vec<Option<u32>>,
     /// Jumps to patch: register PC, stack target.
@@ -901,6 +914,8 @@ struct Lowerer<'a, 'c> {
     /// The children whose units carry the name the `SetName` after their
     /// `FClosure` gives: that `SetName` emits nothing.
     named_children: Vec<bool>,
+    /// Computed at the first captured close, consumed in stack PC order.
+    dead_closes: Option<Vec<usize>>,
 }
 
 impl<'a, 'c> Lowerer<'a, 'c> {
@@ -967,6 +982,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             temp_base: layout.temp_base,
             layout,
             captured_arguments,
+            deferred_cells: DeferredCells::plan(function, &captured_locals, &analysis),
             captured_locals,
             labels,
             fixups,
@@ -977,6 +993,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             store_stubs: Vec::new(),
             inferred_name: None,
             named_children: Vec::new(),
+            dead_closes: None,
             pc: 0,
             last_dest: None,
             checked: FxHashSet::default(),
@@ -1723,6 +1740,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             let register = self.local_register(local as u16);
             let lexical = self.function.local_definitions()[local].is_lexical;
             match (self.captured_locals[local], lexical) {
+                (true, true) if self.deferred_cells.contains(local as u16) => continue,
                 (true, true) => {
                     self.on_local(register, false, true, |b, a| b.a(Opcode::NewCellEmpty, a))?
                 }
@@ -1907,12 +1925,22 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             // ---- locals and parameters ----
             I::GetLocal(local) => self.get_local(local, false)?,
             I::GetLocalCheck(local) => self.get_local(local, true)?,
+            I::InitializeLocal(local) if self.deferred_cells.contains(local) => {
+                // This is the first use of the binding. Its value is rooted
+                // in the source register until NewCell writes its result.
+                let register = self.local_register(local);
+                let (_, [value]) = self.pop_operands::<1>()?;
+                self.on_local(register, false, true, |b, a| {
+                    b.ab(Opcode::NewCell, a, value)
+                })?;
+            }
             I::PutLocal(local) | I::InitializeLocal(local) => {
                 self.put_local(local, false, false)?
             }
             I::SetLocal(local) => self.put_local(local, true, false)?,
             I::PutLocalCheck(local) => self.put_local(local, false, true)?,
             I::SetLocalCheck(local) => self.put_local(local, true, true)?,
+            I::SetLocalUninitialized(local) if self.deferred_cells.contains(local) => {}
             I::SetLocalUninitialized(local) => {
                 let register = self.local_register(local);
                 self.spill_aliases(register)?;
@@ -1927,9 +1955,22 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 }
             }
             I::CloseLocal(local) => {
+                let closes = self
+                    .dead_closes
+                    .get_or_insert_with(|| dead_close::find(self.function, &self.analysis, pc));
+                let dead = closes.last() == Some(&pc);
+                if dead {
+                    closes.pop();
+                }
                 if self.captured_locals[local as usize] {
                     let register = self.local_register(local);
-                    self.on_local(register, true, true, |b, a| b.a(Opcode::CloseCell, a))?;
+                    if dead {
+                        // The stack takes values from cells, never aliases
+                        // their registers. Drop only the frame's reference.
+                        self.on_local(register, false, true, |b, a| b.a(Opcode::LoadUndefined, a))?;
+                    } else {
+                        self.on_local(register, true, true, |b, a| b.a(Opcode::CloseCell, a))?;
+                    }
                 }
             }
             I::GetArg(argument) => {
@@ -3781,14 +3822,17 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             source,
             filename,
         });
-        let body = unit.body_mut();
-        body.debug.positions = positions;
-        body.debug.definition = self
+        let definition = self
             .function
             .debug()
             .and_then(|debug| debug.pc2line.as_ref())
             .and_then(|table| table.definition.one_based());
-        body.direct_eval_sites = self.direct_eval_sites.into();
+        if !positions.is_empty() || definition.is_some() || !self.direct_eval_sites.is_empty() {
+            let metadata = unit.metadata_mut();
+            metadata.positions = positions;
+            metadata.definition = definition;
+            metadata.direct_eval_sites = self.direct_eval_sites.into();
+        }
         let tree = &mut *self.tree;
         tree.analyses.push(self.analysis);
         let scratch = &mut tree.lowering;

@@ -22,7 +22,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::bytecode::{CodeUnit, CodeUnitId, Format, Insn, UnitBody};
+use crate::bytecode::{Capture, CodeUnit, CodeUnitId, Insn, UnitMetadata};
 use crate::heap::Heap;
 use crate::heap::atom::KeyKind;
 use crate::heap::string::StringRepr;
@@ -68,7 +68,9 @@ pub(crate) struct ImageUnit {
     /// The instructions, shared with every runtime that loads the image.
     pub(crate) code: Arc<[Insn]>,
     pub(crate) counts: Counts,
-    pub(crate) body: Arc<UnitBody>,
+    pub(crate) captures: Arc<[Capture]>,
+    pub(crate) debug_name: Arc<str>,
+    pub(crate) metadata: Option<Arc<UnitMetadata>>,
     /// Indices into the image's units, in `MakeClosure` order.
     pub(crate) children: Box<[u32]>,
     pub(crate) name_atom: Option<u32>,
@@ -188,7 +190,7 @@ impl CodeImage {
             "key-operand" => {
                 let unit = &mut units[with_keys?];
                 let mut code = unit.code.to_vec();
-                let insn = code.iter_mut().find(|insn| names_key(insn))?;
+                let insn = code.iter_mut().find(|insn| insn.has_key())?;
                 insn.imm = unit.keys.len() as u32;
                 unit.code = code.into();
             }
@@ -225,9 +227,7 @@ impl CodeImage {
             }
             "ic-count" => units[0].counts.ic_count = u32::MAX,
             "root-captures" => {
-                let mut body = (*units[0].body).clone();
-                body.captures = vec![crate::bytecode::Capture::Register(0)].into();
-                units[0].body = Arc::new(body);
+                units[0].captures = vec![Capture::Register(0)].into();
             }
             "root-flags" => units[0].counts.flags |= crate::bytecode::flags::GENERATOR,
             "yield-flag" => {
@@ -281,16 +281,16 @@ impl CodeImage {
                     + core::mem::size_of_val(&*unit.children)
                     + core::mem::size_of_val(&*unit.constants)
                     + core::mem::size_of_val(&*unit.code)
-                    + unit.body.bytes()
+                    + core::mem::size_of_val(&*unit.captures)
+                    + unit.debug_name.len()
+                    + unit
+                        .metadata
+                        .as_ref()
+                        .map_or(0, |metadata| metadata.bytes())
             })
             .sum();
         atoms + units
     }
-}
-
-/// Whether `insn`'s `imm` is a property key.
-fn names_key(insn: &Insn) -> bool {
-    matches!(insn.op.format(), Format::Key | Format::AKey | Format::ABKey)
 }
 
 /// Encodes the script whose function object is `function`: a script's
@@ -312,7 +312,7 @@ pub(crate) fn encode(
     let captures_nothing = unit
         .captures
         .iter()
-        .all(|capture| *capture == crate::bytecode::Capture::None);
+        .all(|capture| *capture == Capture::None);
     if !unit.has(crate::bytecode::flags::SCRIPT) || !captures_nothing {
         return Err(EncodeError::NotBytecode);
     }
@@ -364,8 +364,9 @@ impl Encoder<'_> {
         self.out.push(None);
         let id = self.heap.bytecode_unit(bytecode);
         let unit = self.units.get(id);
-        let mut keys = Vec::with_capacity(unit.keys.len());
-        for key in unit.keys.iter() {
+        let (code, unit_keys) = unit.owned_code();
+        let mut keys = Vec::with_capacity(unit_keys.len());
+        for key in unit_keys.iter() {
             keys.push(match key.kind() {
                 KeyKind::String(atom) => ImageKey::Atom(self.atom(atom)),
                 KeyKind::Index(_) => ImageKey::Index(key.raw()),
@@ -380,8 +381,9 @@ impl Encoder<'_> {
             .map(|value| self.constant(value))
             .collect::<Result<Box<[_]>, _>>()?;
         let counts = counts_of(&unit);
-        let body = Arc::clone(&unit.body);
-        let code = Arc::clone(&unit.code);
+        let captures = Arc::clone(&unit.captures);
+        let debug_name = Arc::clone(&unit.debug_name);
+        let metadata = unit.metadata.clone();
         let child_count = unit.children.len();
         drop(unit);
         let mut children = Vec::with_capacity(child_count);
@@ -394,7 +396,9 @@ impl Encoder<'_> {
             shared_keys: Arc::from(self.heap.strings.shared().key_slot()),
             code,
             counts,
-            body,
+            captures,
+            debug_name,
+            metadata,
             children: children.into(),
             name_atom,
             constants,
@@ -512,10 +516,9 @@ pub(crate) fn check(image: &ImageData) -> Result<(), LoadError> {
     if root.counts.flags & flags::SCRIPT == 0
         || root.counts.flags & (flags::MODULE | flags::GENERATOR | flags::ASYNC) != 0
         || root
-            .body
             .captures
             .iter()
-            .any(|capture| *capture != crate::bytecode::Capture::None)
+            .any(|capture| *capture != Capture::None)
     {
         return Err(malformed("the root"));
     }
@@ -595,6 +598,14 @@ pub(crate) fn check(image: &ImageData) -> Result<(), LoadError> {
     Ok(())
 }
 
+/// The unit's hold on the image's instructions.
+fn instructions(code: &Arc<[Insn]>) -> crate::bytecode::Instructions {
+    let code = Arc::clone(code);
+    #[cfg(feature = "static-code")]
+    let code = code.into();
+    code
+}
+
 /// What a load builds for one runtime: the atoms it interned.
 pub(crate) struct Loader<'i> {
     pub(crate) image: &'i ImageData,
@@ -636,7 +647,7 @@ impl<'i> Loader<'i> {
         let unit = &self.image.units[index];
         let counts = unit.counts;
         CodeUnit {
-            code: Arc::clone(&unit.code),
+            code: instructions(&unit.code),
             // The validator reads only the table's length: the image's
             // shared table when it has one, so a load allocates no copy.
             keys: match unit.shared_keys.get() {
@@ -651,7 +662,7 @@ impl<'i> Loader<'i> {
             constant_count: counts.constant_count,
             spill_register: counts.spill_register,
             spill_slots: counts.spill_slots,
-            ic_base: core::cell::Cell::new(crate::bytecode::IC_UNRESERVED),
+            ic_base: u32::MAX.into(),
             ic_count: counts.ic_count,
             children: unit
                 .children
@@ -661,7 +672,9 @@ impl<'i> Loader<'i> {
             name_atom: None,
             length: counts.length,
             atoms: Box::new([]),
-            body: Arc::clone(&unit.body),
+            captures: Arc::clone(&unit.captures),
+            debug_name: Arc::clone(&unit.debug_name),
+            metadata: unit.metadata.clone(),
         }
     }
 

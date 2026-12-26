@@ -371,7 +371,7 @@ pub enum InternalData {
     HostFn(crate::vm::native::HostBody),
     /// An embedder's value attached to a host object
     /// (`InternalTag::HostData`), and the bytes the embedder declared it
-    /// holds outside the heap: its external bytes, the record's
+    /// holds outside the heap: its external bytes, part of the record's
     /// [`Record::extra_bytes`], which count toward the trigger and the cap.
     HostData {
         data: alloc::rc::Rc<dyn core::any::Any>,
@@ -401,7 +401,47 @@ pub struct SavedFrame {
     pub state: u8,
 }
 
+impl InternalData {
+    pub(super) fn buffer_bytes(&self) -> usize {
+        match self {
+            Self::Buffer(buffer) => size_of::<super::buffer::Buffer>() + buffer.owned_bytes(),
+            _ => 0,
+        }
+    }
+
+    /// A host object's external bytes, which the embedder declared.
+    pub(super) fn external_bytes(&self) -> usize {
+        match self {
+            Self::HostData { bytes, .. } => *bytes,
+            _ => 0,
+        }
+    }
+
+    /// Storage owned by the record in addition to its internal slots, a
+    /// host object's external bytes among it.
+    pub(super) fn owned_bytes(&self) -> usize {
+        match self {
+            Self::Buffer(_) => self.buffer_bytes(),
+            Self::Bytes(bytes) => bytes.capacity(),
+            Self::Exports(keys) => size_of_val(&**keys),
+            Self::Table(table) => size_of::<super::table::Table>() + table.owned_bytes(),
+            Self::Module(module) => module.owned_bytes(),
+            Self::HostData { bytes, .. } => *bytes,
+            Self::None
+            | Self::Frame(_)
+            | Self::Cursor(_)
+            | Self::View(_)
+            | Self::HostFn(_)
+            | Self::HostExotic(_) => 0,
+        }
+    }
+}
+
 impl Record for Internal {
+    fn extra_bytes(&self) -> usize {
+        self.owned_bytes()
+    }
+
     fn vacant() -> Self {
         Internal {
             tag: InternalTag::None,
@@ -409,41 +449,12 @@ impl Record for Internal {
             data: InternalData::None,
         }
     }
-
-    /// A host object's external bytes; 0 for every other record, whose
-    /// owned bytes are charged by the calls that grow them
-    /// ([`Internal::owned_bytes`]). The internals arena's extra bytes are
-    /// therefore the heap's external bytes ([`super::Heap::external_bytes`]).
-    #[inline(always)]
-    fn extra_bytes(&self) -> usize {
-        match self.data {
-            InternalData::HostData { bytes, .. } => bytes,
-            _ => 0,
-        }
-    }
 }
 
 impl Internal {
-    /// Bytes owned outside the arena: charged to the trigger by the
-    /// allocating calls that grow them, not tracked by the arena (the slots
-    /// change size after allocation). A host object's external bytes are
-    /// not among them: the arena tracks those ([`Record::extra_bytes`]).
+    /// Bytes owned outside the arena, including spare capacity.
     pub fn owned_bytes(&self) -> usize {
-        self.slots.capacity() * size_of::<Value>()
-            + match &self.data {
-                InternalData::None
-                | InternalData::Frame(_)
-                | InternalData::Cursor(_)
-                | InternalData::View(_)
-                | InternalData::Module(_)
-                | InternalData::HostFn(_)
-                | InternalData::HostData { .. }
-                | InternalData::HostExotic(_) => 0,
-                InternalData::Exports(keys) => keys.len() * 8,
-                InternalData::Buffer(buffer) => buffer.owned_bytes(),
-                InternalData::Bytes(bytes) => bytes.capacity(),
-                InternalData::Table(table) => table.owned_bytes(),
-            }
+        self.slots.capacity() * size_of::<Value>() + self.data.owned_bytes()
     }
 }
 
@@ -452,4 +463,16 @@ pub struct PayloadArenas {
     pub functions: Arena<FunctionRecord>,
     pub bytecode: Arena<FunctionBytecode>,
     pub internals: Arena<Internal>,
+    /// Subset of internal storage excluded from the GC growth multiplier.
+    pub(super) buffer_bytes: usize,
+    /// Subset of internal storage the embedder declared
+    /// ([`super::Heap::external_bytes`]).
+    pub(super) external_bytes: usize,
+}
+
+impl PayloadArenas {
+    pub(crate) fn resize_buffer(&mut self, old: usize, new: usize) {
+        self.buffer_bytes = self.buffer_bytes - old + new;
+        self.internals.adjust_extra(old, new);
+    }
 }

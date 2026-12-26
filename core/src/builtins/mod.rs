@@ -906,11 +906,11 @@ fn hidden() -> PropertyFlags {
 fn define(
     cx: &mut Cx<'_>,
     object: ObjectId,
-    name: &str,
+    name: &'static str,
     value: Value,
     flags: PropertyFlags,
 ) -> Result<(), HeapError> {
-    let key = cx.heap.property_key(name)?;
+    let key = cx.heap.static_property_key(name)?;
     define_key(cx, object, key, value, flags)
 }
 
@@ -952,12 +952,12 @@ pub(crate) fn define_name_length(
     result
 }
 
-/// A native function object named `name`, with its `length`, left on the
-/// root stack.
+/// A native function with its table name or an explicit accessor name,
+/// and its `length`, left on the root stack.
 fn native_named(
     cx: &mut Cx<'_>,
     native: Native,
-    name: &str,
+    name: Option<&str>,
     data: Option<ObjectId>,
 ) -> Result<ObjectId, HeapError> {
     let prototype = cx.realm.intrinsic(Intrinsic::FunctionPrototype);
@@ -969,10 +969,10 @@ fn native_named(
         cx.heap
             .set_object_flag(function, crate::heap::object::flags::CONSTRUCTOR);
     }
-    let name = if name.is_empty() {
-        cx.realm.names.empty
-    } else {
-        cx.heap.intern(name)?
+    let name = match name {
+        Some(name) => cx.heap.intern(name)?,
+        None if native.js_name().is_empty() => cx.realm.names.empty,
+        None => cx.heap.intern_static(native.js_name())?,
     };
     let names = cx.realm.names;
     define_name_length(
@@ -1000,7 +1000,7 @@ fn native_pending(
     let name = native.js_name();
     let index = native.index() as usize;
     if !name.is_empty() && cx.heap.native_name(native.index()).is_none() {
-        let atom = cx.heap.intern(name)?;
+        let atom = cx.heap.intern_static(name)?;
         let table = &mut cx.heap.native_names;
         if table.len() <= index {
             table.resize(Native::ALL.len().max(index + 1), None);
@@ -1039,7 +1039,7 @@ fn native_pending(
 /// A native function object with its table name and length, left on the
 /// root stack.
 fn native_function(cx: &mut Cx<'_>, native: Native) -> Result<ObjectId, HeapError> {
-    native_named(cx, native, native.js_name(), None)
+    native_named(cx, native, None, None)
 }
 
 /// A native closure over `data` (an object whose internal slots the native
@@ -1072,10 +1072,37 @@ pub(crate) fn native_data(cx: &mut Cx<'_>, slots: &[Value]) -> Result<ObjectId, 
         .map_err(|error| vm_error::heap_error(cx, error))
 }
 
-/// Defines each native as a non-enumerable method of `object` under its
-/// table name.
+/// A dictionary pays for itself across several methods. Reuse it for
+/// later groups on the same holder, including groups separated by accessors.
+/// Global functions also have dedicated lookup paths and eager aliases.
 fn methods(cx: &mut Cx<'_>, object: ObjectId, list: &[Native]) -> Result<(), HeapError> {
+    let defer = cx.realm.lazy_builtins
+        && object != cx.realm.global()
+        && (list.len() >= 2 || cx.heap.is_dictionary(object));
+    if defer {
+        cx.heap.reserve_methods(object, list.len())?;
+    }
     for &native in list {
+        // The installer itself reads these methods to publish aliases or
+        // keep an intrinsic identity. Those slots must already hold objects.
+        if defer
+            && !matches!(
+                native,
+                Native::ArrayValues
+                    | Native::ArrayToString
+                    | Native::StringTrimEnd
+                    | Native::StringTrimStart
+                    | Native::TypedArrayValues
+                    | Native::MapEntries
+                    | Native::SetValues
+                    | Native::RegExpExec
+                    | Native::ArrayIteratorNext
+            )
+        {
+            let key = cx.heap.static_property_key(native.js_name())?;
+            cx.heap.add_pending_method(object, key, hidden(), native)?;
+            continue;
+        }
         let function = native_pending(cx, native, None)?;
         define(
             cx,
@@ -1086,6 +1113,32 @@ fn methods(cx: &mut Cx<'_>, object: ObjectId, list: &[Native]) -> Result<(), Hea
         )?;
     }
     Ok(())
+}
+
+/// Resolves one entry, without calling user code. Until the function and
+/// both of its own properties have been constructed the dictionary keeps
+/// the original pending entry, so a failed allocation can be retried.
+#[inline(never)]
+pub(crate) fn materialize_method(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    key: crate::PropertyKey,
+) -> Result<(), Throw> {
+    let Some(native) = cx.heap.pending_method(object, key) else {
+        return Ok(());
+    };
+    let mark = cx.heap.roots().mark();
+    cx.heap.roots().push(Value::object(object));
+    let result = native_function(cx, native).and_then(|function| {
+        cx.heap.reshape_property(
+            object,
+            key,
+            hidden(),
+            [Value::object(function), Value::UNDEFINED],
+        )
+    });
+    cx.heap.roots().truncate(mark);
+    result.map_err(|error| vm_error::heap_error(cx, error))
 }
 
 /// Defines a method keyed by a well-known symbol; its name is the table's
@@ -1119,11 +1172,21 @@ fn accessor(
     setter: Option<Native>,
 ) -> Result<(), HeapError> {
     let get = match getter {
-        Some(native) => Value::object(native_named(cx, native, &format!("get {name}"), None)?),
+        Some(native) => Value::object(native_named(
+            cx,
+            native,
+            Some(&format!("get {name}")),
+            None,
+        )?),
         None => Value::UNDEFINED,
     };
     let set = match setter {
-        Some(native) => Value::object(native_named(cx, native, &format!("set {name}"), None)?),
+        Some(native) => Value::object(native_named(
+            cx,
+            native,
+            Some(&format!("set {name}")),
+            None,
+        )?),
         None => Value::UNDEFINED,
     };
     cx.heap
@@ -1520,7 +1583,7 @@ pub(crate) fn detach_array_buffer(cx: &mut Cx<'_>, site: CallSite) -> Result<Val
 
 pub(crate) use bigint::to_bigint;
 pub(crate) use buffer::detach as detach_buffer;
-pub(crate) use buffer::new_array_buffer;
+pub(crate) use buffer::{new_array_buffer, new_static_array_buffer};
 pub(crate) use date::iso_string as date_iso_string;
 pub(crate) use generator::async_from_sync_iterator;
 pub(crate) use json::json_module_text;

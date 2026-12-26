@@ -39,6 +39,10 @@ scratch cache and the async-module evaluation counter belong to each runtime.
 The scratch cache retains its four reusable buffers, 32 KiB bound and
 reentrant leases.
 
+A host can [compile classic scripts ahead of time](../docs/code-images.md).
+`Runtime::load_image` is available in the default core. The root compiler
+enables `image-encode` to export code on the host.
+
 The dependency closure can be checked without a standard library:
 
 ```sh
@@ -91,6 +95,12 @@ takes `&mut self` and returns `Result<_, HeapError>`), never elsewhere.
   its content yet: held across JavaScript (a trap, a getter) or a second
   allocation, it is rooted (`object::root_keys`). `own_property_keys`
   returns its keys rooted.
+- To construct a flat Latin-1 string, use `StringRepr::OneByte(bytes.into())`
+  for owned data or `StringRepr::OneByte(Latin1::Static(bytes))` for a
+  permanent byte slice. Both types live in `heap::string`. `Heap::intern_static`
+  borrows the bytes of an ASCII name and follows the current atom rooting mode.
+  Use `shape::DictEntry::new(key, flags, slot)` for an ordinary dictionary
+  entry. The runtime stores deferred method IDs privately in these entries.
 
 Code that breaks the rule fails under the stress mode:
 
@@ -176,6 +186,41 @@ check nothing.
   `Heap::alloc_closure`, whose record is reachable through the running
   function. A new closure's `length`, `name` and `prototype` are pending until
   first used ([Heap](../docs/heap.md#shapes-and-validity-cells)).
+- A `CodeUnit` keeps its diagnostic name (`debug_name`) even when the
+  compiler strips debug data. Exception handlers, source, positions,
+  definition, filename, direct eval sites and dynamic atom roots share
+  one optional `bytecode::UnitMetadata`. A stripped function without any
+  such data needs only the pointer slot. Build units with `CodeBuilder`,
+  read tables with `handlers()`, `positions()`, `source()`, `atoms()` and
+  the other accessors, and use `metadata_mut()` to edit an unpublished
+  unit. Reading an absent table never allocates.
+
+### Read-only instructions
+
+Enable the core's `static-code` feature to run an immutable Rust
+`&'static [Insn]` directly. The default `CodeUnit::code` remains a
+`Box<[Insn]>`. With the feature, assign an owned `Vec<Insn>` or `Box<[Insn]>`
+using `.into()`. For read-only code, `bytecode::Instructions::from_static`
+accepts the typed slice and an `Rc<Vec<StringId>>` shared by the units of
+one image in one runtime.
+The caller keeps those atoms live until publication. The constructor checks
+image-local string indices and rejects symbols. Immediate property indices
+keep their encoding. The publication validator still checks the unit.
+
+The interpreter borrows the stored slice for dispatch. It resolves keys
+when needed, including on a field or global cache miss. Every runtime
+has its own child IDs, inline caches and atom table. Use
+`CodeUnit::instruction` or `instructions` for resolved operands and
+`unit.code.borrowed()` to inspect the original slice. A mutable borrow of a
+clone or publication through the transient compiler makes an owned copy
+with resolved keys. This lets the collector charge and trace that unit
+without retaining a whole image's relocation table.
+
+`MemoryReport::code.instruction_bytes` counts logical code bytes.
+`CodeStore::borrowed_instruction_bytes()` counts the subset backed by
+static slices, once per published unit. The static store is outside the
+heap cap. The runtime still allocates its metadata, atom bindings, constants
+and caches.
 
 ## Bindings and cells
 
@@ -265,8 +310,10 @@ check nothing.
   sites first in instruction order (0 to 254 in `c`, the rest sharing the
   reserved site 255), then the global forms (`b | c << 8`), then `New`
   (`imm`). `Compiler::publish` reserves the entries, with each site's kind
-  for pruning, and assigns `ic_base`: the first free range that fits, since
-  a freed dynamic unit returns its range.
+  for pruning, and assigns the first free range that fits. A freed dynamic
+  unit returns its range. With `RuntimeConfig::low_memory()`, the image
+  loader defers this reservation to first entry. `CodeUnit::ic_base()`
+  returns `None` while a range is pending. Call plans skip pending units.
 - The `GetField` hit reads the object, cell and value arenas as fields of
   the heap, disjoint from the register file, so the loop keeps its register
   window across a hit.
@@ -294,8 +341,12 @@ check nothing.
 - A prototype hit on a dictionary-mode holder is cached: any change to a
   prototype clears the cell, dictionary or not. A dictionary-mode receiver
   is not cached.
-- A megamorphic `GetField` site probes a shared table of 4,096 entries,
-  keyed by receiver shape and property key, and fills it from its misses.
+- A megamorphic `GetField` site probes a shared table keyed by receiver
+  shape and property key. The first cacheable fill reserves 4,096 entries
+  by default. With `compact_growth`, including `RuntimeConfig::low_memory()`,
+  it starts at 256 entries (6 KiB) and doubles on repeated collisions up
+  to 4,096 entries (96 KiB). If the heap cap prevents growth, reads keep
+  using the existing table.
 - The `ic-stats` counters exist with the feature and in debug builds, so
   tests see hits. `Runtime::ic_report` prints them, and `qjs --ic-stats`
   (CLI feature `ic-stats`) prints the report to stderr at exit.

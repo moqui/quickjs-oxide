@@ -5,6 +5,106 @@ use super::super::table::Table;
 use super::*;
 
 #[test]
+fn permanent_atom_prefix_stops_at_unpinned_strings() {
+    use crate::heap::AtomMode;
+    let mut heap = Heap::default();
+    for name in ["first", "second", "third"] {
+        heap.intern(name).unwrap();
+    }
+    assert_eq!(heap.pinned_prefix, 3);
+    assert_eq!(heap.pinned_atoms.capacity(), 0);
+    heap.set_atom_mode(AtomMode::Weak);
+    let gap = heap.intern("temporary").unwrap();
+    heap.roots().push(Value::string(gap));
+    let tail = heap.intern_pinned("permanent").unwrap();
+    heap.pin_atom(tail);
+    assert_eq!(heap.pinned_prefix, 3);
+    assert_eq!(heap.pinned_atoms, [tail]);
+    heap.roots().pop_one();
+    heap.collect();
+    assert!(!heap.is_live(Value::string(gap)));
+    heap.collect(); // Release the slot from the stress-mode quarantine.
+    let reused = heap.intern_pinned("replacement").unwrap();
+    assert_eq!(reused, gap);
+    assert_eq!(heap.pinned_prefix, 4);
+    heap.collect();
+    assert_eq!(heap.intern("permanent"), Ok(tail));
+    assert_eq!(heap.report().pinned_atoms, 5);
+    heap.verify();
+}
+
+#[test]
+fn pending_closure_survives_an_oom_halfway_through_its_properties() {
+    use crate::{PropertyFlags, PropertyKey};
+    let mut heap = Heap::default();
+    let function = heap.alloc_function_with(None, None, 0).unwrap();
+    heap.roots().push(Value::object(function));
+    let flags = PropertyFlags::data(false, false, true);
+    let entries = [
+        (PropertyKey::index(0).unwrap(), flags),
+        (PropertyKey::index(1).unwrap(), flags),
+    ];
+    let pending = heap.pending_closure_shape(function, &entries).unwrap();
+    heap.pending_closure_shapes[0] = Some(pending);
+    heap.collect();
+    assert_eq!(heap.shapes.growth_for(1, &heap.gc.room), 0);
+    assert_ne!(heap.shapes.growth_for(2, &heap.gc.room), 0);
+    // Provide the two slots, but room for at most one new shape.
+    let need = Need {
+        values: [2, 0],
+        ..Need::default()
+    };
+    let cap = heap.bytes() + heap.growth_bytes(&need);
+    heap.gc_mut().limits.max_bytes = cap;
+    let values = [Value::TRUE, Value::FALSE];
+    let result = heap.unpend_closure(function, None, &values);
+    assert_eq!(result, Err(HeapError::OutOfMemory));
+    assert!(heap.is_pending_closure(function));
+    assert_eq!(heap.shape_of(function), pending);
+    heap.gc_mut().limits.max_bytes = usize::MAX;
+    heap.unpend_closure(function, None, &values).unwrap();
+    assert!(!heap.is_pending_closure(function));
+    for (i, (key, flags)) in entries.into_iter().enumerate() {
+        assert_eq!(heap.lookup_own(function, key), Some((i as u32, flags)));
+        assert_eq!(heap.get_slot(function, i as u32), values[i]);
+    }
+}
+
+/// Far from the cap a concatenation takes the safepoint's fast path, but
+/// the contents it sets aside never exceed what the cap leaves.
+#[test]
+fn ropes_admitted_from_the_headroom_stay_within_the_cap() {
+    let mut heap = Heap::default();
+    let part = heap.alloc_string(&"x".repeat(1024)).unwrap();
+    heap.roots().push(Value::string(part));
+    let cap = heap.bytes() + (4 << 20);
+    heap.gc_mut().limits.max_bytes = cap;
+    let mut made = 0;
+    let failed = loop {
+        match heap.alloc_rope(part, part) {
+            Ok(rope) => heap.roots().push(Value::string(rope)),
+            Err(error) => break error,
+        }
+        made += 1;
+        assert!(heap.bytes() + heap.flattening_reserve() <= cap, "{made}");
+    };
+    assert_eq!(failed, HeapError::OutOfMemory);
+    assert!(made > 1500, "{made} ropes of 2 KiB in 4 MiB");
+}
+
+#[test]
+fn a_shared_buffer_reserves_the_control_block_even_at_length_zero() {
+    use crate::heap::buffer::{Buffer, SharedBytes};
+
+    let backing = Buffer::shared(0, Some(4096));
+    let control = size_of::<SharedBytes>() + 2 * size_of::<usize>();
+    assert_eq!(backing.owned_bytes(), 4096 + control);
+    let bytes = InternalData::Buffer(Box::new(backing)).owned_bytes();
+    assert_eq!(bytes, size_of::<Buffer>() + control + 4096);
+    assert_eq!(Buffer::owned(0, Some(4096)).owned_bytes(), 0);
+}
+
+#[test]
 fn cap_includes_the_bitmaps_of_a_growing_arena() {
     let mut heap = Heap::default();
     let baseline = heap.bytes();

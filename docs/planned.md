@@ -49,14 +49,16 @@ Delivery: one pull request per item, in the order of section 8, each with its ac
 
 ## 2. Memory accounting
 
-`Runtime::memory_report() -> MemoryReport` is the one source of every memory number these items report and the embedder reads. It walks the arena bitmaps, the free lists and the capacities without a collection, and reports per arena, the value heap, ropes, atoms, the code store, the regular-expression programs, the register file, the inline caches and the collector ([Heap](heap.md#statistics-and-the-memory-report) lists the fields). Its `reserved_bytes()` is by construction `Heap::bytes()`, the figure the cap compares against.
+`Runtime::memory_report() -> MemoryReport` is the one source of every memory number these items report and the embedder reads. It walks the arena bitmaps, the free lists and the capacities without a collection, and reports per arena, the value heap, ropes, atoms, the code store, the regular-expression programs, the register file, the inline caches and the collector ([Heap](heap.md#statistics-and-the-memory-report) lists the fields). Its `reserved_bytes()` is by construction `Heap::bytes()`, the storage already reserved. Deferred string reads can require additional headroom, shown separately.
 
-The items add to it what they need to report:
+The report includes the following fields for the cap work.
 
 | Field | Content | For |
 | --- | --- | --- |
-| atoms | the table's capacity beside the count | 3.2 |
+| atoms | hash capacity and reserved bytes beside the count | 3.2 |
 | per arena | bytes the records own out of line (string units, BigInt limbs, buffers, tables, suspended frames), beside bytes reserved | 3.2 |
+| side tables and code | atom and shape allocations, live and reserved dynamic code and RegExp storage | 3.2 |
+| outside the heap | collector worklists, VM stack, roots and queued jobs | 3.3 |
 
 `qjs --memory-report` prints it at exit, and `bench.py memory` reads peak RSS from the operating system; the two are reported side by side, since the process floor (16 MiB on an empty script) and the allocator's own overhead are outside the heap's view.
 
@@ -66,7 +68,10 @@ The items add to it what they need to report:
 
 ### 3.1 The trigger under a cap
 
-The trigger bounds reserved memory by a budget, and under a cap the budget is at most one growth step below the cap ([Heap](heap.md#the-trigger)), so the collection happens before the heap reaches the cap and the heap sits one step below it. This item measures whether the budget's lateness of one allocation needs a second check at the safepoint under a cap (the capped-run table of 3.5).
+The trigger's budget is clamped to the cap. Every capped safepoint checks
+growth independently of the trigger. This preserves the threshold for a
+live set close to the cap ([Heap](heap.md#the-trigger)). The capped-run
+table of 3.4 measures this policy.
 
 ### 3.2 Growth that stops at the cap, and shrinking
 
@@ -99,7 +104,7 @@ The "controlled workloads under PSP-class memory" of #122's exit are: the 37 sui
 | **code image** (`.oxc`) | the lowered units of one script or module graph, with their constants by value (atoms by text, numbers, BigInt digits, regular expressions as source and flags), no heap state | any runtime of the same build, by interning the constants and publishing the units | parsing, compiling and lowering the source; the front end need not be on the device |
 | **heap snapshot** (`.oxs`) | every arena, the value heap, the atom table, the shapes, the realm, the code store and the regular-expression store of a runtime at a quiescent point | a new runtime, in place of `Runtime::new` and whatever setup scripts ran before the snapshot | the realm's initialization (about 3.1 M instructions) and the program's own setup |
 
-A device port compiles on the host (`qjs --compile`) and ships images; in a build without a compile host, `eval`, the `Function` constructors and dynamic `import()` of source throw `InternalError: no compiler`, an entry the [deviation ledger](deviations.md) gains for such builds. A port that wants a warm start ships a snapshot of the realm plus its framework.
+The [first implementation](code-images.md) covers classic scripts via `qjsc`, `qjs-rt` and the core loader. It preserves the core's existing errors for unavailable dynamic source and modules. The module graph, integrated `qjs` options and warm-start snapshots below remain proposals.
 
 ### 4.2 Position independence and the format
 
@@ -110,7 +115,7 @@ Every cross-record reference in the core is an index (`ObjectId`, `StringId`, `S
 - per arena: the live bitmap, then the live records in index order; the loader's allocation reuses dead indices from the bitmap. Record fields that own Rust allocations (string units, BigInt limbs, buffers, the shape's transitions and lazy table, the collection tables) are written as their contents and rebuilt as allocations by the loader;
 - hash tables are rebuilt at load from what they index: the atom table from the records flagged `is_atom` (their stored `hash` is written, so rebuilding is insertion without rehashing), `shape_roots` from the shapes without a parent, each shape's `transitions` from its children's parent links, `prototypes` (cells and dependents) from the shapes' prototype fields and the cell arena, the regular-expression index from the records. A shape's lazy property table stays unbuilt until the first lookup that wants it;
 - the inline caches start empty: the loader reserves each unit's `ic_count` entries in publication order, so `ic_base` is unchanged;
-- the static units and the heap's live dynamic units are written alike (a `Function`-made function live in the heap keeps its unit), each as its `Insn`s, handlers, captures, children, flags, counts, name atom, length, the position table and, unless the snapshot is stripped, the source text; `DebugInfo.filename` goes through one string table;
+- the static units and the heap's live dynamic units are written alike (a `Function`-made function live in the heap keeps its unit), each as its `Insn`s, handlers, captures, children, flags, counts, name atom, length, the position table and, unless the snapshot is stripped, the source text; `CodeUnit::filename()` goes through one string table;
 - ropes are flattened by the writer (a snapshot runs a full collection first, which the writer triggers; flattening is what the next operation on the rope would do anyway);
 - a `SharedArrayBuffer`'s bytes are written as bytes (sharing is a property of a running process); a detached buffer writes its flag;
 - of the collector's state, only `live_bytes` is written; the loaded runtime starts with `allocated = 0` and the usual threshold rule.

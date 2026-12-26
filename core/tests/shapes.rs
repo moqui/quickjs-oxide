@@ -27,6 +27,179 @@ fn add(heap: &mut Heap, object: ObjectId, key: PropertyKey) {
 }
 
 #[test]
+fn dictionary_storage_needs_room_even_with_preallocated_value_slots() {
+    let mut heap = Heap::default();
+    let global = heap
+        .alloc_object(ObjectKind::GlobalObject, None, 128)
+        .unwrap();
+    let root = heap.handles().create(Value::object(global));
+    heap.collect();
+    heap.collect();
+    let empty = heap.bytes();
+    heap.gc_mut().limits.max_bytes = empty;
+    for _ in 0..100 {
+        assert_eq!(
+            heap.add_property(global, index(0), DEFAULT, Value::TRUE),
+            Err(HeapError::OutOfMemory)
+        );
+        assert!(heap.own_keys(global).is_empty());
+        assert_eq!(heap.bytes(), empty);
+    }
+    heap.gc_mut().limits = HeapLimits::default();
+    for i in 0..100 {
+        add(&mut heap, global, index(i));
+    }
+    heap.collect();
+    assert!(heap.bytes() >= empty + 100 * size_of::<oxide_core::shape::DictEntry>());
+    let keys = heap.own_keys(global);
+    let full = heap.bytes();
+    heap.gc_mut().limits.max_bytes = full;
+    // The key table fills before the preallocated value range does.
+    let failed = (100..128)
+        .find(|&i| {
+            heap.add_property(global, index(i), DEFAULT, Value::TRUE) == Err(HeapError::OutOfMemory)
+        })
+        .expect("a key table growth");
+    assert_eq!(heap.lookup_own(global, index(failed)), None);
+    assert_eq!(&heap.own_keys(global)[..100], &keys);
+    assert_eq!(heap.lookup_own(global, index(0)), Some((0, DEFAULT)));
+    assert_eq!(
+        heap.get_slot(global, 0),
+        Value::int32(index(0).raw() as i32)
+    );
+    for i in 0..80 {
+        assert!(heap.delete_property(global, index(i)).unwrap());
+    }
+    assert_eq!(heap.bytes(), full);
+    heap.gc_mut().limits = HeapLimits::default();
+    for i in failed..180 {
+        add(&mut heap, global, index(i));
+    }
+    assert_eq!(
+        heap.own_keys(global),
+        (80..180).map(index).collect::<Vec<_>>()
+    );
+    heap.handles().release(root);
+    heap.collect();
+    assert!(heap.bytes() < empty);
+}
+
+#[test]
+fn failed_conversion_keeps_the_transition_shape_and_property() {
+    let mut heap = Heap::default();
+    let object = held(&mut heap, None);
+    add(&mut heap, object, index(0));
+    heap.collect();
+    let shape = heap.shape_of(object);
+    heap.gc_mut().limits.max_bytes = heap.bytes();
+    assert_eq!(
+        heap.delete_property(object, index(0)),
+        Err(HeapError::OutOfMemory)
+    );
+    assert_eq!(heap.shape_of(object), shape);
+    assert!(!heap.is_dictionary(object));
+    assert_eq!(heap.lookup_own(object, index(0)), Some((0, DEFAULT)));
+    heap.gc_mut().limits = HeapLimits::default();
+    assert!(heap.delete_property(object, index(0)).unwrap());
+    assert!(heap.is_dictionary(object));
+}
+
+#[test]
+fn failed_sparse_conversion_leaves_only_dense_elements_for_retry() {
+    for (count, dictionary) in [(24, false), (128, false), (128, true)] {
+        let mut heap = Heap::default();
+        let object = heap
+            .alloc_object_with_elements(ObjectKind::Ordinary, None, 8, count)
+            .unwrap();
+        heap.handles().create(Value::object(object));
+        if dictionary {
+            add(&mut heap, object, index(count));
+            heap.delete_property(object, index(count)).unwrap();
+        }
+        for i in 0..count {
+            heap.set_element(object, i, Value::int32(i as i32)).unwrap();
+        }
+        heap.collect();
+        let before = heap.bytes();
+        heap.gc_mut().limits.max_bytes = before;
+        let keys = heap.own_keys(object);
+        let shape = heap.shape_of(object);
+        for _ in 0..2 {
+            assert_eq!(heap.make_sparse(object), Err(HeapError::OutOfMemory));
+            assert_eq!(heap.shape_of(object), shape);
+            assert_eq!(heap.own_keys(object), keys);
+            assert!(heap.lookup_own(object, index(0)).is_none());
+            assert_eq!(heap.get_element(object, 0), Value::int32(0));
+            assert!(heap.bytes() <= before);
+        }
+        heap.gc_mut().limits = HeapLimits::default();
+        heap.make_sparse(object).unwrap();
+        assert_eq!(heap.own_keys(object), keys);
+        for i in 0..count {
+            assert!(heap.get_element(object, i).is_empty());
+            assert_eq!(
+                heap.get_property(object, index(i)),
+                Some(Value::int32(i as i32))
+            );
+        }
+    }
+}
+
+#[test]
+fn weak_transitions_charge_only_branches_and_release_dead_siblings() {
+    use oxide_core::heap::arena::Record;
+    let mut heap = Heap::default();
+    let holder = held(&mut heap, None);
+    let parent = heap.shape_of(holder);
+    let first = held(&mut heap, None);
+    add(&mut heap, first, index(0));
+    let child = heap.shape_of(first);
+    assert_eq!(heap.shape(parent).extra_bytes(), 0);
+    for branches in [3, 8] {
+        let mut handles = Vec::new();
+        for key in 1..branches {
+            let object = heap.alloc_object(ObjectKind::Ordinary, None, 4).unwrap();
+            handles.push(heap.handles().create(Value::object(object)));
+            add(&mut heap, object, index(key));
+            assert_eq!(
+                heap.shape(parent).transitions.find(index(key), DEFAULT),
+                Some(heap.shape_of(object))
+            );
+        }
+        assert_eq!(heap.shape(parent).transitions.len(), branches as usize);
+        assert!(heap.shape(parent).extra_bytes() > 0);
+        for handle in handles {
+            heap.handles().release(handle);
+        }
+        heap.collect();
+        let root = heap.shape(parent);
+        assert_eq!(root.transitions.len(), 1);
+        assert_eq!(root.transitions.find(index(0), DEFAULT), Some(child));
+        assert_eq!(root.extra_bytes(), 0);
+    }
+}
+
+#[test]
+fn a_lookup_skips_the_optional_table_at_the_cap() {
+    let mut heap = Heap::default();
+    let object = held(&mut heap, None);
+    for i in 0..=TABLE_THRESHOLD {
+        add(&mut heap, object, index(i));
+    }
+    let shape = heap.shape_of(object);
+    heap.collect();
+    let before = heap.bytes();
+    heap.gc_mut().limits.max_bytes = before;
+    assert_eq!(heap.lookup_own(object, index(1)), Some((1, DEFAULT)));
+    assert!(!heap.shape(shape).has_table());
+    assert_eq!(heap.bytes(), before);
+    heap.gc_mut().limits = HeapLimits::default();
+    assert_eq!(heap.lookup_own(object, index(1)), Some((1, DEFAULT)));
+    assert!(heap.shape(shape).has_table());
+    assert!(heap.bytes() > before);
+}
+
+#[test]
 fn lookup_table_exists_only_above_eight_properties() {
     let mut heap = Heap::default();
     let object = held(&mut heap, None);
@@ -40,11 +213,7 @@ fn lookup_table_exists_only_above_eight_properties() {
     assert_eq!(TABLE_THRESHOLD, 8);
     assert!(!heap.shape(heap.shape_of(object)).has_table());
     add(&mut heap, object, keys[8]);
-    // A hit near the top walks less than the threshold and builds nothing;
-    // a lookup that walks past it builds the table.
     assert_eq!(heap.lookup_own(object, keys[8]), Some((8, DEFAULT)));
-    assert!(!heap.shape(heap.shape_of(object)).has_table());
-    assert_eq!(heap.lookup_own(object, keys[0]), Some((0, DEFAULT)));
     assert!(heap.shape(heap.shape_of(object)).has_table());
     for (slot, &key) in keys.iter().enumerate() {
         assert_eq!(heap.lookup_own(object, key), Some((slot as u32, DEFAULT)));
@@ -53,6 +222,56 @@ fn lookup_table_exists_only_above_eight_properties() {
             Value::int32(key.raw() as i32)
         );
     }
+}
+
+#[test]
+fn adding_properties_keeps_intermediate_shapes_table_free() {
+    let mut heap = Heap::default();
+    let object = held(&mut heap, None);
+    for value in 0..DICTIONARY_THRESHOLD {
+        let parent = heap.shape_of(object);
+        add(&mut heap, object, index(value));
+        assert!(!heap.shape(parent).has_table(), "{value} properties");
+    }
+
+    // A duplicate at the limit must be rejected before dictionary conversion.
+    let full = heap.shape_of(object);
+    assert_eq!(
+        heap.add_property(object, index(0), DEFAULT, Value::NULL),
+        Err(HeapError::DuplicateKey)
+    );
+    assert_eq!(heap.shape_of(object), full);
+    assert!(!heap.shape(full).has_table());
+    add(&mut heap, object, index(DICTIONARY_THRESHOLD));
+    assert!(heap.is_dictionary(object));
+}
+
+#[test]
+fn duplicate_checks_preserve_accessors_before_and_after_lookup() {
+    let mut heap = Heap::default();
+    let object = held(&mut heap, None);
+    let key = heap.property_key("getter").unwrap();
+    let flags = PropertyFlags::accessor(false, true);
+    heap.add_accessor(object, key, flags, Value::int32(10), Value::int32(11))
+        .unwrap();
+    for value in 1..=8 {
+        add(&mut heap, object, index(value));
+    }
+
+    let shape = heap.shape_of(object);
+    for has_table in [false, true] {
+        assert_eq!(
+            heap.add_property(object, key, DEFAULT, Value::NULL),
+            Err(HeapError::DuplicateKey)
+        );
+        assert_eq!(heap.shape_of(object), shape);
+        assert_eq!(heap.shape(shape).has_table(), has_table);
+        assert_eq!(heap.lookup_own(object, key), Some((0, flags)));
+        assert_eq!(heap.get_slot(object, 0), Value::int32(10));
+        assert_eq!(heap.get_slot(object, 1), Value::int32(11));
+    }
+    add(&mut heap, object, index(9));
+    assert_eq!(heap.lookup_own(object, index(9)), Some((10, DEFAULT)));
 }
 
 #[test]
@@ -303,6 +522,29 @@ fn prototype_chain_reads_and_set_prototype() {
 }
 
 #[test]
+fn prototype_guards_pay_for_their_dependency_path_only_on_demand() {
+    let mut heap = Heap::default();
+    let base = held(&mut heap, None);
+    let child = held(&mut heap, Some(base));
+    let receiver = held(&mut heap, Some(child));
+    heap.collect();
+    let cap = heap.bytes();
+    let roots = heap.table_bytes();
+    heap.gc_mut().limits.max_bytes = cap;
+    assert_eq!(heap.validity_cell(receiver), Err(HeapError::OutOfMemory));
+    assert_eq!(heap.bytes(), cap);
+    heap.gc_mut().limits.max_bytes = usize::MAX;
+    let guard = heap.validity_cell(receiver).unwrap();
+    assert!(roots > 0);
+    assert!(heap.table_bytes() > roots);
+    assert!(heap.cell_is_valid(guard));
+    add(&mut heap, base, index(1));
+    assert!(!heap.cell_is_valid(guard));
+    let fresh = heap.validity_cell(receiver).unwrap();
+    assert!(heap.cell_is_valid(fresh));
+}
+
+#[test]
 fn validity_cells_invalidate_transitively() {
     let mut heap = Heap::default();
     let x = heap.property_key("x").unwrap();
@@ -450,8 +692,8 @@ fn accessors_take_two_slots() {
 
 #[test]
 fn a_shape_read_repeatedly_builds_its_own_table() {
-    // Every lookup is answered within the walk (a hit near the top), so
-    // none walks the threshold; the fourth builds the shape's table.
+    // Hits near the top count too: the shape keeps the table its first
+    // lookup builds, and the later ones read it and allocate nothing.
     let mut heap = Heap::default();
     let object = held(&mut heap, None);
     let keys: Vec<_> = (1..=10).map(index).collect();
@@ -459,10 +701,85 @@ fn a_shape_read_repeatedly_builds_its_own_table() {
         add(&mut heap, object, key);
     }
     let shape = heap.shape_of(object);
-    for _ in 1..oxide_core::shape::TABLE_AFTER_LOOKUPS {
-        assert_eq!(heap.lookup_own(object, keys[8]), Some((8, DEFAULT)));
-        assert!(!heap.shape(shape).has_table());
-    }
+    assert!(!heap.shape(shape).has_table(), "adding builds no table");
+    let before = heap.bytes();
     assert_eq!(heap.lookup_own(object, keys[8]), Some((8, DEFAULT)));
     assert!(heap.shape(shape).has_table());
+    let with_table = heap.bytes();
+    assert!(with_table > before);
+    for _ in 0..4 {
+        assert_eq!(heap.lookup_own(object, keys[8]), Some((8, DEFAULT)));
+    }
+    assert_eq!(heap.bytes(), with_table);
+}
+
+#[test]
+fn failed_accessor_growth_preserves_the_data_property_for_retry() {
+    let mut heap = Heap::default();
+    let object = held(&mut heap, None);
+    let first = heap.property_key("first").unwrap();
+    let key = heap.property_key("middle").unwrap();
+    let last = heap.property_key("last").unwrap();
+    let data = PropertyFlags::data(false, true, true);
+    add(&mut heap, object, first);
+    let old = Value::object(heap.alloc_object(ObjectKind::Ordinary, None, 0).unwrap());
+    heap.add_property(object, key, data, old).unwrap();
+    add(&mut heap, object, last);
+    // Enter dictionary mode with one hole. An accessor needs two fresh slots.
+    add(&mut heap, object, index(0));
+    heap.delete_property(object, index(0)).unwrap();
+    let receiver = held(&mut heap, Some(object));
+    let cell = heap.validity_cell(receiver).unwrap();
+    let accessor = PropertyFlags::accessor(false, true);
+    let pair = [Value::TRUE, Value::FALSE];
+    heap.collect();
+    heap.collect();
+    heap.gc_mut().limits.max_bytes = heap.bytes();
+    assert_eq!(
+        heap.reshape_property(object, key, accessor, pair),
+        Err(HeapError::OutOfMemory)
+    );
+    heap.collect();
+    assert_eq!(heap.lookup_own(object, key), Some((1, data)));
+    assert_eq!(heap.get_property(receiver, key), Some(old));
+    assert!(heap.is_live(old));
+    assert_eq!(heap.own_keys(object), [first, key, last]);
+    assert!(heap.cell_is_valid(cell));
+
+    heap.gc_mut().limits = HeapLimits::default();
+    heap.reshape_property(object, key, accessor, pair).unwrap();
+    assert!(!heap.cell_is_valid(cell));
+    heap.collect();
+    assert!(!heap.is_live(old), "a freed slot must not retain its value");
+    let (slot, flags) = heap.lookup_own(object, key).unwrap();
+    assert_eq!(flags, accessor);
+    assert_eq!(heap.get_slot(object, slot), pair[0]);
+    assert_eq!(heap.get_slot(object, slot + 1), pair[1]);
+    assert_eq!(heap.own_keys(object), [first, key, last]);
+}
+
+#[test]
+fn reshaping_back_to_data_releases_both_accessor_values() {
+    let mut heap = Heap::default();
+    let object = held(&mut heap, None);
+    let key = index(0);
+    for n in 0..4 {
+        add(&mut heap, object, index(n));
+    }
+    let getter = Value::object(heap.alloc_object(ObjectKind::Ordinary, None, 0).unwrap());
+    let handle = heap.handles().create(getter);
+    let setter = Value::object(heap.alloc_object(ObjectKind::Ordinary, None, 0).unwrap());
+    heap.handles().release(handle);
+
+    // Only reshape_property roots the pair during conversion and growth.
+    let accessor = PropertyFlags::accessor(true, true);
+    heap.reshape_property(object, key, accessor, [getter, setter])
+        .unwrap();
+    heap.collect();
+    assert!(heap.is_live(getter) && heap.is_live(setter));
+    heap.reshape_property(object, key, DEFAULT, [Value::TRUE, Value::UNDEFINED])
+        .unwrap();
+    heap.collect();
+    assert!(!heap.is_live(getter) && !heap.is_live(setter));
+    assert_eq!(heap.get_property(object, key), Some(Value::TRUE));
 }

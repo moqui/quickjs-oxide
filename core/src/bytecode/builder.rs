@@ -6,7 +6,7 @@
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 
-use super::{Capture, CodeUnit, CodeUnitId, DebugInfo, Format, Handler, Insn, Opcode};
+use super::{Capture, CodeUnit, CodeUnitId, Format, Handler, Insn, Opcode, UnitMetadata};
 use crate::heap::atom::PropertyKey;
 use crate::vm::ic::{FIELD_NO_SITE, GLOBAL_NO_SITE, IcKind};
 
@@ -216,7 +216,7 @@ impl CodeBuilder {
         let keys = key_table(&mut self.code);
         CodeUnit {
             code: self.code.into(),
-            keys: keys.into(),
+            keys: super::shared(keys),
             register_count: layout.register_count,
             parameter_count: layout.parameter_count,
             local_count: layout.local_count,
@@ -225,41 +225,36 @@ impl CodeBuilder {
             constant_count: layout.constant_count,
             spill_register: layout.spill_register.unwrap_or(super::NO_SPILL),
             spill_slots: layout.spill_slots,
-            ic_base: core::cell::Cell::new(super::IC_UNRESERVED),
+            ic_base: 0.into(),
             ic_count,
             children: layout.children.into(),
+            captures: super::shared(layout.captures),
+            debug_name: super::shared_str(layout.name),
             name_atom: layout.name_atom,
             length: layout.length,
             atoms: Box::new([]),
-            body: alloc::sync::Arc::new(super::UnitBody {
+            metadata: UnitMetadata {
                 handlers: self.handlers.into(),
-                captures: layout.captures.into(),
-                debug: DebugInfo {
-                    name: layout.name.into(),
-                    filename: layout.filename,
-                    positions: Box::new([]),
-                    definition: None,
-                },
+                filename: layout.filename,
                 source: layout.source,
-                direct_eval_sites: Box::new([]),
-            }),
+                ..Default::default()
+            }
+            .into_optional(),
         }
     }
 }
 
 /// Moves the property keys the instructions name into the unit's key table,
 /// each once in order of first use, and leaves each key operand its index.
-fn key_table(code: &mut [Insn]) -> Box<[crate::PropertyKey]> {
-    let names_key =
-        |insn: &Insn| matches!(insn.op.format(), Format::Key | Format::AKey | Format::ABKey);
-    let uses = code.iter().filter(|insn| names_key(insn)).count();
+pub(super) fn key_table(code: &mut [Insn]) -> Vec<crate::PropertyKey> {
+    let uses = code.iter().filter(|insn| insn.has_key()).count();
     if uses == 0 {
-        return Box::new([]);
+        return Vec::new();
     }
     let mut keys: Vec<crate::PropertyKey> = Vec::with_capacity(uses);
     // A short unit's few keys are found by a scan; a long one's by a map.
     let mut index: Option<crate::FxHashMap<u32, u32>> = (uses > 32).then(crate::FxHashMap::default);
-    for insn in code.iter_mut().filter(|insn| names_key(insn)) {
+    for insn in code.iter_mut().filter(|insn| insn.has_key()) {
         let raw = insn.imm;
         let found = match &index {
             Some(index) => index.get(&raw).copied(),
@@ -280,7 +275,7 @@ fn key_table(code: &mut [Insn]) -> Box<[crate::PropertyKey]> {
             }
         };
     }
-    keys.into()
+    keys
 }
 
 /// Writes each cache site's index into its instruction and returns the

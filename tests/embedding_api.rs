@@ -1,5 +1,12 @@
 //! The embedding API: every method through the public surface.
 
+#[path = "embedding_api/heap_limits.rs"]
+mod heap_limits;
+#[path = "embedding_api/lazy_builtins.rs"]
+mod lazy_builtins;
+#[path = "embedding_api/typed_array_fast_access.rs"]
+mod typed_array_fast_access;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -716,6 +723,121 @@ fn failed_module_loads_do_not_leave_half_built_records_reachable() {
 }
 
 #[test]
+fn failed_transitive_star_reexports_and_normalize_errors_evict_cleanly() {
+    use std::cell::Cell;
+
+    struct ChainLoader {
+        allow_blocked: Rc<Cell<bool>>,
+    }
+
+    impl ModuleLoader for ChainLoader {
+        fn normalize(
+            &mut self,
+            scope: &mut ModuleScope<'_>,
+            _referrer: &str,
+            specifier: &str,
+            _: &ModuleImportAttributes,
+        ) -> Result<String, Value> {
+            if specifier == "blocked:spec" {
+                if self.allow_blocked.get() {
+                    return Ok("allowed.mjs".into());
+                }
+                return Err(scope
+                    .new_native_error(
+                        NativeErrorKind::Reference,
+                        "blocked specifier 'blocked:spec'",
+                    )
+                    .unwrap());
+            }
+            Ok(specifier.strip_prefix("./").unwrap_or(specifier).to_owned())
+        }
+
+        fn load(
+            &mut self,
+            scope: &mut ModuleScope<'_>,
+            name: &str,
+            _: &ModuleImportAttributes,
+        ) -> Result<ModuleSource, Value> {
+            let source = match name {
+                "chain_root.mjs" => "export * from './chain_mid.mjs';",
+                "chain_mid.mjs" => "export * from './chain_leaf.mjs';",
+                "chain_leaf.mjs" => "export * from 'missing:leaf';",
+                "norm_parent.mjs" => "export * from 'blocked:spec';",
+                "allowed.mjs" => "export const ok = 321;",
+                _ => {
+                    return Err(scope
+                        .new_native_error(
+                            NativeErrorKind::Reference,
+                            &format!("could not load '{name}'"),
+                        )
+                        .unwrap());
+                }
+            };
+            Ok(ModuleSource::source(source))
+        }
+    }
+
+    let allow_blocked = Rc::new(Cell::new(false));
+    let (runtime, mut context) = runtime();
+    runtime
+        .set_module_loader(ChainLoader {
+            allow_blocked: Rc::clone(&allow_blocked),
+        })
+        .unwrap();
+
+    // A multi-hop `export *` chain whose leaf dependency fails must evict every
+    // ancestor record so retrying any link rejects cleanly until the leaf exists.
+    run_module(
+        &mut context,
+        "globalThis.chainLog = [];\n\
+         for (const spec of ['./chain_root.mjs', './chain_mid.mjs', './chain_leaf.mjs', './chain_root.mjs']) {\n\
+           try { await import(spec); chainLog.push('ok:' + spec); }\n\
+           catch (e) { chainLog.push(spec + ':' + e.message); }\n\
+         }",
+    )
+    .unwrap();
+    assert_eq!(
+        context.eval("chainLog.join('|')").unwrap(),
+        string(
+            "./chain_root.mjs:could not load 'missing:leaf'|\
+             ./chain_mid.mjs:could not load 'missing:leaf'|\
+             ./chain_leaf.mjs:could not load 'missing:leaf'|\
+             ./chain_root.mjs:could not load 'missing:leaf'"
+        )
+    );
+    context
+        .define_module("missing:leaf", vec![("deep".into(), Value::Int(55))])
+        .unwrap();
+    run_module(
+        &mut context,
+        "const mod = await import('./chain_root.mjs'); globalThis.chainValue = mod.deep;",
+    )
+    .unwrap();
+    assert_eq!(context.eval("chainValue").unwrap(), Value::Int(55));
+
+    // A failure thrown from `ModuleLoader::normalize` must also evict the
+    // half-built parent record and allow a later retry to succeed.
+    run_module(
+        &mut context,
+        "globalThis.normLog = [];\n\
+         try { await import('./norm_parent.mjs'); normLog.push('ok1'); } catch (e) { normLog.push('err1:' + e.message); }\n\
+         try { await import('./norm_parent.mjs'); normLog.push('ok2'); } catch (e) { normLog.push('err2:' + e.message); }",
+    )
+    .unwrap();
+    assert_eq!(
+        context.eval("normLog.join('|')").unwrap(),
+        string("err1:blocked specifier 'blocked:spec'|err2:blocked specifier 'blocked:spec'")
+    );
+    allow_blocked.set(true);
+    run_module(
+        &mut context,
+        "const mod = await import('./norm_parent.mjs'); globalThis.normValue = mod.ok;",
+    )
+    .unwrap();
+    assert_eq!(context.eval("normValue").unwrap(), Value::Int(321));
+}
+
+#[test]
 fn evicted_failed_module_records_are_collected_by_gc() {
     use std::cell::Cell;
 
@@ -1057,7 +1179,7 @@ fn a_small_heap_runs_js_with_compact_growth_even_at_the_default_gc_budget() {
 
     // Shared builtin names let even the default growth steps fit 160 KiB.
     let cap = 128 << 10;
-    let mut gc_only = RuntimeConfig::low_memory();
+    let mut gc_only = RuntimeConfig::low_memory().with_lazy_builtins(false);
     gc_only.options.heap.max_bytes = cap;
     gc_only.compact_growth = false;
     assert!(matches!(
@@ -1082,9 +1204,8 @@ fn a_small_heap_reports_oom_for_script_constants_and_can_retry() {
     config.options.heap.max_bytes = 160 << 10;
     let runtime = Runtime::try_with_config(config).unwrap();
     let context = runtime.context();
-    // With shared builtin names, the literal itself fits, but allocating
-    // the function fails. The failed compilation must release the literal.
-    let script = format!("'{}'", "x".repeat(64 << 10));
+    // The string alone consumes the cap, independent of the size of the realm.
+    let script = format!("'{}'", "x".repeat(config.options.heap.max_bytes));
     assert_eq!(context.eval(&script), Err(RuntimeError::OutOfMemory));
     assert_eq!(
         runtime.disassemble(script.as_bytes(), "test.js"),
@@ -2661,6 +2782,312 @@ fn a_shared_buffer_round_trips() {
     assert_eq!(context.eval("new Uint8Array(s)[1]").unwrap(), Value::Int(1));
 }
 
+mod static_buffer {
+    use super::*;
+    use quickjs_oxide::engine::api::core::RuntimeConfig;
+
+    static ASSET: &[u8] = &[1, 2, 3, 4, 5, 6, 7, 8];
+
+    fn expose(ctx: &Context, buffer: &ObjectRef) {
+        global(ctx, "asset", Value::Object(buffer.clone()));
+    }
+
+    fn borrows(ctx: &Context, buffer: &ObjectRef, bytes: &'static [u8]) -> bool {
+        ctx.with_array_buffer_bytes(buffer, |actual| std::ptr::eq(actual, bytes))
+            .unwrap()
+    }
+
+    #[test]
+    fn writes_through_every_view_match_an_owned_buffer() {
+        let rt = Runtime::new();
+        let ctx = rt.context();
+        for operation in [
+            "u[1] = 255",
+            "Reflect.defineProperty(u,'2',{value:221})",
+            "u.set(new Uint8Array([42,43]), 1)",
+            "u.set(u.subarray(1,5), 2)",
+            "u.set(new Uint16Array(asset, 0, 3), 1)",
+            "u.copyWithin(2,0,5)",
+            "u.fill(42,2,4)",
+            "u.reverse()",
+            "u.sort((a,b) => b-a)",
+            "u.subarray(2).setFromHex('face')",
+            "u.setFromBase64('AQIDAA==')",
+            "new DataView(asset,1).setUint32(1,0xabcdef01,true)",
+            "new BigUint64Array(asset)[0] = 0xdeadbeefn",
+            "Atomics.store(u, 3, 254)",
+            "Atomics.add(u, 2, 4)",
+            "Atomics.compareExchange(u, 1, 2, 42)",
+            "u[1] = {valueOf(){u[0]=66; return 77}}",
+            "try { u.setFromHex('abxx') } catch (e) { if (!(e instanceof SyntaxError)) throw e }",
+        ] {
+            let script = format!(
+                "(() => {{ const u=new Uint8Array(asset), d=new DataView(asset);
+                    {operation}; return [u.join(','),d.getUint32(0),d.getUint32(4)].join('|') }})()"
+            );
+            let owned = ctx.new_array_buffer(ASSET).unwrap();
+            expose(&ctx, &owned);
+            let expected = ctx.eval(&script).unwrap();
+            let borrowed = ctx.new_static_array_buffer(ASSET).unwrap();
+            expose(&ctx, &borrowed);
+            assert!(borrows(&ctx, &borrowed, ASSET));
+            assert_eq!(ctx.eval(&script).unwrap(), expected, "{operation}");
+            rt.run_gc().unwrap();
+            assert_eq!(
+                ctx.array_buffer_to_vec(&borrowed).unwrap(),
+                ctx.array_buffer_to_vec(&owned).unwrap(),
+                "{operation}"
+            );
+            assert!(!borrows(&ctx, &borrowed, ASSET), "{operation}");
+        }
+    }
+
+    #[test]
+    fn reads_no_ops_and_failed_conversions_leave_the_asset_in_place() {
+        let ctx = Runtime::new().context();
+        let b = ctx.new_static_array_buffer(ASSET).unwrap();
+        expose(&ctx, &b);
+        ctx.write_array_buffer(&b, ASSET.len(), &[]).unwrap();
+        assert!(matches!(
+            ctx.write_array_buffer(&b, usize::MAX, &[9]),
+            Err(RuntimeError::Exception(_))
+        ));
+        let script = r#"
+        (() => {
+            const u = new Uint8Array(asset), d = new DataView(asset);
+            if (asset.resizable || asset.detached || asset.maxByteLength !== 8) return false;
+            if (u[0] !== 1 || d.getUint16(0) !== 258 || Atomics.load(u,2) !== 3) return false;
+            if (Atomics.compareExchange(u, 0, 9, 5) !== 1) return false;
+            u.fill(9,1,1); u.copyWithin(3,4,4); u.subarray(7).reverse();
+            u.set(new Uint8Array(0)); u.setFromHex('');
+            let calls = 0;
+            u[8] = {valueOf(){ calls++; return 42 }};
+            try { u[1] = {valueOf(){ calls++; throw 7 }} } catch(e) { if(e!==7) throw e }
+            try { d.setInt32(6,1); return false } catch(e) { if (!(e instanceof RangeError)) throw e }
+            try { asset.resize(4); return false } catch(e) { if (!(e instanceof TypeError)) throw e }
+            return calls === 2;
+        })()
+    "#;
+        assert_eq!(ctx.eval(script).unwrap(), Value::Bool(true));
+        assert!(borrows(&ctx, &b, ASSET));
+        ctx.detach_array_buffer(&Value::Object(b.clone())).unwrap();
+        assert_eq!(ctx.array_buffer_len(&b).unwrap(), None);
+        assert!(ctx.write_array_buffer(&b, 0, &[]).is_err());
+        let empty = ctx.new_static_array_buffer(&[]).unwrap();
+        ctx.write_array_buffer(&empty, 0, &[]).unwrap();
+        assert_eq!(ctx.array_buffer_len(&empty).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn slicing_and_transfer_keep_independent_backing_and_view_identity() {
+        let ctx = Runtime::new().context();
+        let b = ctx.new_static_array_buffer(ASSET).unwrap();
+        expose(&ctx, &b);
+        let Value::Object(slice) = ctx.eval("asset.slice(2,-1)").unwrap() else {
+            panic!("slice")
+        };
+        assert!(borrows(&ctx, &slice, &ASSET[2..7]));
+        ctx.write_array_buffer(&slice, 1, &[91]).unwrap();
+        assert!(borrows(&ctx, &b, ASSET));
+        let Value::Object(moved) = ctx
+            .eval("var u=new Uint8Array(asset); asset.transfer(5)")
+            .unwrap()
+        else {
+            panic!("transfer")
+        };
+        assert!(borrows(&ctx, &moved, &ASSET[..5]));
+        assert_eq!(
+            ctx.eval("asset.detached && u.length===0").unwrap(),
+            Value::Bool(true)
+        );
+        expose(&ctx, &moved);
+        let Value::Object(grown) = ctx.eval("asset.transferToFixedLength(7)").unwrap() else {
+            panic!("transferToFixedLength")
+        };
+        assert_eq!(
+            ctx.array_buffer_to_vec(&grown).unwrap(),
+            [1, 2, 3, 4, 5, 0, 0]
+        );
+        assert_eq!(ctx.array_buffer_len(&moved).unwrap(), None);
+        assert_eq!(ctx.array_buffer_to_vec(&slice).unwrap(), [3, 91, 5, 6, 7]);
+    }
+
+    #[test]
+    fn views_hold_the_buffer_across_gc_and_a_first_write_is_local_to_one_runtime() {
+        let ctx = Runtime::new().context();
+        let other = Runtime::new().context();
+        let second = other.new_static_array_buffer(ASSET).unwrap();
+        ctx.define_function(
+            &ctx.global_object().unwrap(),
+            "load",
+            0,
+            |scope: &mut Scope<'_>| scope.new_static_array_buffer(ASSET).map(Value::Object),
+        )
+        .unwrap();
+        ctx.eval("var u=new Uint8Array(load()), d=new DataView(u.buffer)")
+            .unwrap();
+        ctx.runtime().run_gc().unwrap();
+        let Value::Object(b) = ctx.eval("u.buffer").unwrap() else {
+            panic!("buffer")
+        };
+        assert!(borrows(&ctx, &b, ASSET));
+        ctx.write_array_buffer(&b, 0, &[0, 42]).unwrap();
+        assert_eq!(ctx.eval("u[1]+d.getUint16(0)").unwrap(), Value::Int(84));
+        assert!(borrows(&other, &second, ASSET));
+        assert_eq!(other.array_buffer_to_vec(&second).unwrap(), ASSET);
+    }
+
+    #[test]
+    fn low_memory_rejects_the_copy_before_mutation_and_can_continue() {
+        static LARGE: [u8; 512 << 10] = [7; 512 << 10];
+        let mut config = RuntimeConfig::low_memory();
+        config.options.heap.max_bytes = 256 << 10;
+        let rt = Runtime::try_with_config(config).unwrap();
+        let ctx = rt.context();
+        assert_eq!(ctx.new_array_buffer(&LARGE), Err(RuntimeError::OutOfMemory));
+        let b = ctx.new_static_array_buffer(&LARGE).unwrap();
+        expose(&ctx, &b);
+        assert_eq!(
+            ctx.write_array_buffer(&b, 1, &[42]),
+            Err(RuntimeError::OutOfMemory)
+        );
+        ctx.eval("var u=new Uint8Array(asset), d=new DataView(asset)")
+            .unwrap();
+        for op in [
+            "u[0]=0",
+            "u.fill(0)",
+            "u.set(new Uint8Array([0]))",
+            "u.copyWithin(1,0,1)",
+            "u.setFromHex('00')",
+            "u.reverse()",
+            "d.setUint32(0,0)",
+            "Atomics.add(u,1,1)",
+            "asset.transfer(524289)",
+        ] {
+            let source = format!(
+                "try {{ {op}; false }} catch (e) {{ e instanceof InternalError && e.message==='out of memory' }}"
+            );
+            assert_eq!(ctx.eval(&source).unwrap(), Value::Bool(true), "{op}");
+            assert!(borrows(&ctx, &b, &LARGE), "{op}");
+        }
+        assert_eq!(
+            ctx.eval("u[0] + d.getUint8(1) + 28").unwrap(),
+            Value::Int(42)
+        );
+        assert!(rt.memory_report().unwrap().reserved_bytes() <= config.options.heap.max_bytes);
+    }
+
+    #[test]
+    fn conversions_can_transfer_or_write_before_the_outer_operation() {
+        let ctx = Runtime::new().context();
+        for operation in [
+            "u[0] = arg",
+            "try { d.setInt8(0,arg) } catch(e) { if (!(e instanceof TypeError)) throw e }",
+        ] {
+            let b = ctx.new_static_array_buffer(ASSET).unwrap();
+            expose(&ctx, &b);
+            let Value::Object(moved) = ctx
+                .eval(&format!(
+                    "(() => {{ const u = new Uint8Array(asset), d = new DataView(asset);
+                    let moved;
+                    const arg = {{ valueOf() {{ moved = asset.transfer(); return 99 }} }};
+                    {operation}; return moved }})()"
+                ))
+                .unwrap()
+            else {
+                panic!("transferred buffer")
+            };
+            assert!(borrows(&ctx, &moved, ASSET));
+            assert_eq!(ctx.array_buffer_len(&b).unwrap(), None);
+        }
+        let b = ctx.new_static_array_buffer(ASSET).unwrap();
+        expose(&ctx, &b);
+        let result = ctx.eval(
+            "new Uint8Array(asset.slice({ valueOf() {
+                new Uint8Array(asset)[0] = 33; return 0
+            } }))[0]",
+        );
+        assert_eq!(result.unwrap(), Value::Int(33));
+    }
+
+    #[test]
+    fn resizing_and_transferring_owned_bytes_preserve_the_charge() {
+        let mut config = RuntimeConfig::low_memory();
+        config.options.heap.max_bytes = 256 << 10;
+        let rt = Runtime::try_with_config(config).unwrap();
+        let ctx = rt.context();
+        ctx.eval("var a = new ArrayBuffer(4, {maxByteLength: 1 << 20})")
+            .unwrap();
+        let used = || rt.memory_report().unwrap().internals.used_bytes;
+        let before = used();
+        ctx.eval("a.resize(16384); new Uint8Array(a)[0] = 33")
+            .unwrap();
+        rt.run_gc().unwrap();
+        let grown = used();
+        assert_eq!(grown - before, 16384 - 4);
+        ctx.eval("a.resize(8)").unwrap();
+        assert_eq!(used(), grown);
+        for script in ["a.resize(1 << 20)", "a.transfer(1 << 20)"] {
+            assert_eq!(ctx.eval(script), Err(RuntimeError::OutOfMemory));
+            assert_eq!(
+                ctx.eval("a.byteLength === 8 && new Uint8Array(a)[0] === 33")
+                    .unwrap(),
+                Value::Bool(true)
+            );
+        }
+        ctx.eval("a = a.transferToFixedLength(16384)").unwrap();
+        rt.run_gc().unwrap();
+        assert_eq!(used(), grown);
+        assert_eq!(ctx.eval("new Uint8Array(a)[0]").unwrap(), Value::Int(33));
+        ctx.eval("a = null").unwrap();
+        rt.run_gc().unwrap();
+        assert!(used() < before);
+    }
+
+    #[test]
+    fn a_growable_shared_buffer_reserves_its_maximum_until_collected() {
+        let mut config = RuntimeConfig::low_memory();
+        config.options.heap.max_bytes = 256 << 10;
+        let rt = Runtime::try_with_config(config).unwrap();
+        let ctx = rt.context();
+        let used = || rt.memory_report().unwrap().internals.used_bytes;
+        let initial = used();
+        ctx.eval("var shared = new SharedArrayBuffer(4, {maxByteLength: 65536})")
+            .unwrap();
+        rt.run_gc().unwrap();
+        let reserved = used();
+        assert!(reserved >= initial + 65536);
+        ctx.eval("shared.grow(65536); Atomics.store(new Uint8Array(shared), 65535, 42)")
+            .unwrap();
+        rt.run_gc().unwrap();
+        assert_eq!(used(), reserved);
+        ctx.eval("shared = null").unwrap();
+        rt.run_gc().unwrap();
+        assert_eq!(used(), initial);
+    }
+
+    #[test]
+    fn out_of_range_view_indices_do_not_wrap_into_the_asset_on_32_bit_targets() {
+        let ctx = Runtime::new().context();
+        let b = ctx.new_static_array_buffer(ASSET).unwrap();
+        expose(&ctx, &b);
+        for operation in [
+            "new Uint8Array(asset, 2**32)",
+            "new Uint32Array(asset, 0, 2**30)",
+            "new DataView(asset, 2**32)",
+            "new DataView(asset, 0, 2**32)",
+            "new DataView(asset).getUint16(2**32-1)",
+            "new DataView(asset).setInt8(2**32, 99)",
+            "Atomics.store(new Uint8Array(asset), 2**32, 99)",
+        ] {
+            let source =
+                format!("try {{ {operation}; false }} catch(e) {{ e instanceof RangeError }}");
+            assert_eq!(ctx.eval(&source).unwrap(), Value::Bool(true), "{operation}");
+        }
+        assert!(borrows(&ctx, &b, ASSET));
+    }
+}
+
 // ---- conversions ----
 
 use quickjs_oxide::engine::api::core::{CallableRef, FromJs, IntoJs, ObjectRef};
@@ -3527,4 +3954,114 @@ fn sized_host_objects_count_toward_the_trigger_and_the_cap() {
     context.eval("keep = null;").unwrap();
     runtime.run_gc().unwrap();
     assert_eq!(runtime.external_bytes().unwrap(), 0);
+}
+
+mod array_slice_large {
+    //! `Array.prototype.slice` on arrays far past `ArrayCreate`'s up-front
+    //! reserve of 65,536 element slots. The sizes straddling the reserve are in
+    //! `core/tests/corpus/array_slice_large.js`; these are too long for a run
+    //! that collects at every allocation.
+
+    use quickjs_oxide::engine::api::core::{Runtime, Value};
+    use quickjs_oxide_host::SystemHost;
+
+    fn eval_string(program: &str) -> String {
+        let runtime = Runtime::new_with_host_services(SystemHost::default());
+        let context = runtime.new_context().expect("create context");
+        match context.eval(program) {
+            Ok(Value::String(value)) => value.to_utf8_lossy(),
+            Ok(other) => panic!("expected a string completion, got {other:?}"),
+            Err(error) => panic!("evaluation failed: {error}"),
+        }
+    }
+
+    fn check_size(n: u32) {
+        let program = format!(
+            r#"
+            function same(b, from, count) {{
+              if (b.length !== count) return 'length ' + b.length;
+              for (var i = 0; i < count; i++) {{
+                if (!(i in b) || b[i] !== from + i) return 'at ' + i + ': ' + b[i];
+              }}
+              return 'ok';
+            }}
+            var n = {n};
+            var a = new Array(n);
+            for (var i = 0; i < n; i++) a[i] = i;
+            var out = [
+              same(a.slice(0), 0, n),
+              same(a.slice(1), 1, n - 1),
+              same(a.slice(0, 10), 0, 10),
+              same(a.slice(n - 70000, n - 1), n - 70000, 69999),
+              same(a.slice(-65537), n - 65537, 65537),
+            ];
+            var f = new Array(n).fill(1).slice(1);
+            out.push(f.length, f[f.length - 1], f.includes(undefined));
+            var h = new Array(n); h[0] = 'first'; h[n - 1] = 'last';
+            var hs = h.slice(0);
+            out.push(hs.length, hs[0], hs[n - 1], 1 in hs, (n - 2) in hs);
+            var t = new Array(n); t[0] = 'only';
+            var ts = t.slice(0);
+            out.push(ts.length, ts[0], (n - 1) in ts);
+            ts[n - 1] = 'grown';
+            out.push(ts[n - 1], ts.length);
+            out.join(' ');
+            "#
+        );
+        let m = n - 1;
+        assert_eq!(
+            eval_string(&program),
+            format!(
+                "ok ok ok ok ok {m} 1 false {n} first last false false {n} only false grown {n}"
+            ),
+            "n = {n}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        feature = "gc-stress",
+        ignore = "gc-stress collects at every allocation"
+    )]
+    fn slice_of_100_000_elements_keeps_every_element() {
+        check_size(100_000);
+    }
+
+    #[test]
+    #[cfg_attr(
+        feature = "gc-stress",
+        ignore = "gc-stress collects at every allocation"
+    )]
+    fn slice_of_1_000_000_elements_keeps_every_element() {
+        check_size(1_000_000);
+    }
+
+    #[test]
+    #[cfg_attr(
+        feature = "gc-stress",
+        ignore = "gc-stress collects at every allocation"
+    )]
+    fn slice_of_19_670_425_elements_keeps_the_last_element() {
+        let result = eval_string(
+            r#"
+            var n = 19670425;
+            var big = new Array(n).fill(1);
+            big[0] = 'first'; big[65536] = 'reserve'; big[n - 1] = 'last';
+            var cut = big.slice(1);
+            var copy = big.slice(0);
+            [
+              cut.length, cut[0], cut[65535], cut[cut.length - 1],
+              cut.includes(undefined), cut.indexOf('last'),
+              copy.length, copy[0], copy[n - 1], copy.includes(undefined),
+              big.length, big[0], big[n - 1], big.includes(undefined),
+            ].join(' ');
+            "#,
+        );
+        assert_eq!(
+            result,
+            "19670424 1 reserve last false 19670423 \
+             19670425 first last false \
+             19670425 first last false"
+        );
+    }
 }

@@ -6,6 +6,7 @@
 //! ([`Heap::safepoint`]) or on an explicit [`Heap::collect`].
 
 use alloc::{vec, vec::Vec};
+use core::cell::Cell;
 use core::mem;
 use core::time::Duration;
 
@@ -137,6 +138,16 @@ pub struct Roots {
     pub fixed: Vec<Value>,
 }
 
+impl Roots {
+    pub(super) fn storage_bytes(&self) -> usize {
+        use super::report::storage;
+        storage(&self.stack.values)
+            + storage(&self.handles.slots)
+            + storage(&self.handles.free)
+            + storage(&self.fixed)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeapLimits {
     /// Reserved bytes the heap may not exceed; `usize::MAX` for no cap.
@@ -165,7 +176,7 @@ pub struct GcStats {
 /// memory before the budget is reached. Every arena and the value heap charge
 /// their growth steps here; a step past the budget zeroes the threshold, so
 /// the next safepoint collects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Room {
     /// Bytes of growth steps left below the budget.
     left: isize,
@@ -174,7 +185,7 @@ pub struct Room {
     /// The safepoint's fast path while `allocated` stays below it: the
     /// threshold, or less under a cap, where it is also the nominal bytes that
     /// may be allocated before the cap is checked again.
-    fast: usize,
+    fast: Cell<usize>,
     /// Bytes of growth steps a capped heap may take before its safepoints
     /// check the cap again; `isize::MAX` without a cap.
     cap_left: isize,
@@ -188,7 +199,7 @@ impl Room {
         Room {
             left: isize::MAX,
             threshold: usize::MAX,
-            fast: usize::MAX,
+            fast: Cell::new(usize::MAX),
             cap_left: isize::MAX,
             compact_growth: false,
         }
@@ -200,7 +211,7 @@ impl Room {
         Room {
             left: left.min(isize::MAX as usize) as isize,
             threshold,
-            fast: threshold,
+            fast: Cell::new(threshold),
             cap_left: isize::MAX,
             compact_growth: false,
         }
@@ -220,17 +231,17 @@ impl Room {
         self.left = self.left.saturating_sub(bytes);
         if self.left < 0 {
             self.threshold = 0;
-            self.fast = 0;
+            self.fast.set(0);
         }
         self.cap_left = self.cap_left.saturating_sub(bytes);
         if self.cap_left < 0 {
-            self.fast = 0;
+            self.fast.set(0);
         }
     }
 
     /// Every safepoint takes the slow path until the next check of the cap.
-    pub(super) fn check_cap(&mut self) {
-        self.fast = 0;
+    pub(super) fn check_cap(&self) {
+        self.fast.set(0);
     }
 
     /// After a check of the cap at `allocated` nominal bytes: `headroom`
@@ -238,12 +249,12 @@ impl Room {
     /// safepoints check it again; none when it is negative.
     fn set_cap_headroom(&mut self, allocated: usize, headroom: isize) {
         self.cap_left = headroom;
-        self.fast = if headroom < 0 {
+        self.fast.set(if headroom < 0 {
             0
         } else {
             self.threshold
                 .min(allocated.saturating_add(headroom as usize))
-        };
+        });
     }
 
     #[inline]
@@ -301,15 +312,27 @@ pub struct GcState {
 pub const DEFAULT_MIN_HEAP: usize = 1 << 20;
 
 impl GcState {
+    pub(super) fn workspace_bytes(&self) -> usize {
+        use super::report::storage;
+        storage(&self.mark_stack)
+            + storage(&self.shape_stack)
+            + storage(&self.weak)
+            + storage(&self.bytecode_stack)
+            + storage(&self.pauses)
+            + self.ephemerons.allocation_size()
+            + self.ephemerons.values().map(storage).sum::<usize>()
+    }
+
     pub fn new(limits: HeapLimits) -> Self {
-        let mut room = Room::new(DEFAULT_MIN_HEAP, DEFAULT_MIN_HEAP);
+        let budget = DEFAULT_MIN_HEAP.min(limits.max_bytes);
+        let room = Room::new(budget, DEFAULT_MIN_HEAP);
         if limits.max_bytes != usize::MAX {
             room.check_cap();
         }
         GcState {
             allocated: 0,
             room,
-            budget: DEFAULT_MIN_HEAP,
+            budget,
             held: 0,
             min_heap: DEFAULT_MIN_HEAP,
             growth_factor: 2.0,
@@ -339,9 +362,9 @@ impl GcState {
     pub fn configure(&mut self, min_heap: usize, growth_factor: f64, reserved: usize) {
         self.min_heap = min_heap;
         self.growth_factor = growth_factor;
-        self.budget = min_heap;
+        self.budget = min_heap.min(self.limits.max_bytes);
         self.room
-            .reset_budget(Room::new(min_heap.saturating_sub(reserved), min_heap));
+            .reset_budget(Room::new(self.budget.saturating_sub(reserved), min_heap));
         if self.limits.max_bytes != usize::MAX {
             self.room.check_cap();
         }
@@ -372,6 +395,22 @@ impl GcState {
         false
     }
 
+    /// Admits an allocation of `nominal` bytes that also sets `aside` bytes
+    /// apart for later (a rope's content), when the headroom under the cap
+    /// covers both; otherwise nothing, and the safepoint must check the cap.
+    #[inline]
+    pub(super) fn admit_aside(&mut self, nominal: usize, aside: usize) -> bool {
+        let allocated = self.allocated.saturating_add(nominal);
+        let left =
+            isize::try_from(aside).map_or(-1, |aside| self.room.cap_left.saturating_sub(aside));
+        if left < 0 || allocated >= self.room.fast.get() || self.always_slow() {
+            return false;
+        }
+        self.room.cap_left = left;
+        self.allocated = allocated;
+        true
+    }
+
     #[cfg(feature = "gc-stress")]
     fn stress_tick(&mut self) -> bool {
         if !self.stress {
@@ -388,6 +427,19 @@ impl GcState {
 }
 
 impl Heap {
+    /// Installation can root a whole realm or script at once. After the
+    /// temporary roots are released, compact runtimes need not retain the
+    /// staging buffers or the worklists of a GC during installation.
+    pub(crate) fn finish_installation(&mut self) {
+        if self.gc.room.compact_growth {
+            self.roots.stack.values.shrink_to_fit();
+            self.held_atoms.shrink_to_fit();
+            self.gc.mark_stack.shrink_to_fit();
+            self.gc.shape_stack.shrink_to_fit();
+            self.gc.bytecode_stack.shrink_to_fit();
+        }
+    }
+
     /// The allocation safepoint. Collects when the trigger fires (or always
     /// under stress), and enforces the heap cap: an allocation that would cross
     /// it collects first and fails with `OutOfMemory` if that does not free
@@ -398,51 +450,63 @@ impl Heap {
             return Err(HeapError::OutOfMemory);
         }
         let nominal = need.nominal_bytes();
-        if self.gc.allocated + nominal < self.gc.room.fast && !self.gc.always_slow() {
-            self.gc.allocated += nominal;
+        let allocated = self.gc.allocated.saturating_add(nominal);
+        if allocated < self.gc.room.fast.get() && !self.gc.always_slow() {
+            self.gc.allocated = allocated;
             return Ok(());
         }
-        self.safepoint_slow(need, keep)
+        self.safepoint_slow(need, keep, nominal)
     }
 
     #[cold]
     #[inline(never)]
-    fn safepoint_slow(&mut self, need: &Need, keep: &[Value]) -> Result<(), HeapError> {
-        let nominal = need.nominal_bytes();
+    pub(super) fn safepoint_slow(
+        &mut self,
+        need: &Need,
+        keep: &[Value],
+        nominal: usize,
+    ) -> Result<(), HeapError> {
         #[allow(unused_mut)]
-        let mut collect = self.gc.allocated + nominal >= self.gc.room.threshold;
+        let mut collect = self.gc.allocated.saturating_add(nominal) >= self.gc.room.threshold;
         #[cfg(feature = "gc-stress")]
         {
             collect |= self.gc.stress_tick();
         }
         let capped = self.gc.limits.max_bytes != usize::MAX;
-        let over = |heap: &Heap| {
-            heap.bytes()
-                .saturating_add(heap.gc.held)
-                .saturating_add(heap.growth_bytes(need))
-                .saturating_add(need.extra)
-                > heap.gc.limits.max_bytes
-        };
-        let over_cap = capped && over(self);
+        let over_cap = capped && self.over_cap(need);
         if collect || over_cap {
-            let mark = self.roots.stack.mark();
-            for &value in keep {
-                self.roots.stack.push(value);
-            }
-            self.collect();
-            self.roots.stack.truncate(mark);
-            if capped && over(self) {
+            self.collect_keeping(keep);
+            if capped && self.over_cap(need) {
                 return Err(HeapError::OutOfMemory);
             }
         }
         if capped {
-            self.set_cap_headroom();
+            // What the caller takes now is not in the heap yet.
+            self.set_cap_headroom(need.extra);
         } else {
             // Mutable access to the GC settings invalidated the old cap.
             self.gc.room.set_cap_headroom(self.gc.allocated, isize::MAX);
         }
-        self.gc.allocated += nominal;
+        self.gc.allocated = self.gc.allocated.saturating_add(nominal);
         Ok(())
+    }
+
+    pub(crate) fn collect_keeping(&mut self, keep: &[Value]) {
+        let mark = self.roots.stack.mark();
+        for &value in keep {
+            self.roots.stack.push(value);
+        }
+        self.collect();
+        self.roots.stack.truncate(mark);
+    }
+
+    pub(super) fn over_cap(&self, need: &Need) -> bool {
+        self.bytes()
+            .saturating_add(self.flattening_reserve())
+            .saturating_add(self.gc.held)
+            .saturating_add(self.growth_bytes(need))
+            .saturating_add(need.extra)
+            > self.gc.limits.max_bytes
     }
 
     /// After a check of the cap that passed: what the heap may allocate and
@@ -453,14 +517,17 @@ impl Heap {
     /// more (a step is at most an arena's capacity) and for the tables to
     /// double, and is half of what is left after that: a safepoint takes the
     /// fast path only while the heap is far from the cap, and checks it
-    /// exactly near it, as before.
-    fn set_cap_headroom(&mut self) {
+    /// exactly near it, as before. `taken` bytes of the safepoint that asks
+    /// come on top of what the heap holds.
+    fn set_cap_headroom(&mut self, taken: usize) {
         let max = self.gc.limits.max_bytes;
         let kept = self
             .bytes()
             .saturating_mul(2)
             .saturating_add(self.table_bytes())
-            .saturating_add(self.gc.held);
+            .saturating_add(self.flattening_reserve())
+            .saturating_add(self.gc.held)
+            .saturating_add(taken);
         let headroom = if kept >= max {
             -1
         } else {
@@ -485,7 +552,12 @@ impl Heap {
         if max == usize::MAX {
             return Ok(());
         }
-        let over = |heap: &Heap| heap.bytes().saturating_add(heap.gc.held) > max;
+        let over = |heap: &Heap| {
+            heap.bytes()
+                .saturating_add(heap.flattening_reserve())
+                .saturating_add(heap.gc.held)
+                > max
+        };
         if over(self) {
             self.collect();
             if over(self) {
@@ -500,10 +572,7 @@ impl Heap {
     /// The bytes the cap leaves for a text to hold, without a collection;
     /// `usize::MAX` without a cap.
     pub(crate) fn room_to_hold(&self) -> usize {
-        match self.gc.limits.max_bytes {
-            usize::MAX => usize::MAX,
-            max => max.saturating_sub(self.bytes().saturating_add(self.gc.held)),
-        }
+        self.remaining_bytes()
     }
 
     /// The bytes [`Heap::hold`] counts now.
@@ -581,12 +650,18 @@ impl Heap {
             self.values.release_sweep_storage();
             reserved = self.bytes();
         }
+        // A long-lived backing store cannot supply slots for new objects.
+        // Charge it to the cap and budget once. Applying the growth factor
+        // to it would also give unrelated allocations more room before GC.
+        // Switching from manual GC can supply an older live count.
+        let buffers = self.payloads.buffer_bytes.min(live);
         let gc = &mut self.gc;
         gc.allocated = 0;
-        let step = budget_step(reserved);
+        let step = budget_step(reserved - buffers);
         let mut budget = gc
             .min_heap
-            .max((live as f64 * (1.0 + gc.growth_factor)) as usize);
+            .max(((live - buffers) as f64 * (1.0 + gc.growth_factor)) as usize)
+            .saturating_add(buffers);
         // The cap clamps the room for growth steps, not the threshold: a live
         // set within a step of the cap would otherwise collect at every
         // safepoint, where the cap check already collects when it must.
@@ -596,11 +671,13 @@ impl Heap {
         }
         // Free space of the wrong shape, or a live set that grew: the heap
         // takes one more step before the next collection.
-        gc.budget = budget.max(reserved + step);
+        gc.budget = budget
+            .max(reserved.saturating_add(step))
+            .min(gc.limits.max_bytes);
         gc.room.reset_budget(if gc.manual {
             Room::unbounded()
         } else {
-            Room::new(gc.budget - reserved, threshold)
+            Room::new(gc.budget.saturating_sub(reserved), threshold)
         });
         // a capped heap checks the cap at its next safepoint, which sets the
         // headroom again
@@ -648,6 +725,9 @@ impl Heap {
                 .iter()
                 .map(|frame| Value::object(frame.function)),
         );
+        for index in 0..self.pinned_prefix {
+            self.strings.mark(index);
+        }
         for &id in self
             .pinned_atoms
             .iter()
@@ -669,7 +749,7 @@ impl Heap {
             let index = self.code.pinned()[position];
             let id = crate::bytecode::CodeUnitId(index | crate::bytecode::DYNAMIC);
             if let Some(unit) = self.code.mark(id) {
-                stack.extend(unit.atoms.iter().map(|&atom| Value::string(atom)));
+                stack.extend(unit.atoms().iter().map(|&atom| Value::string(atom)));
             }
         }
         let mut shapes = mem::take(&mut self.gc.shape_stack);
@@ -814,8 +894,14 @@ impl Heap {
                         && self.strings.local(index).flat().is_none()
                         && let Some(&(left, right)) = self.ropes.get(&index)
                     {
-                        stack.push(Value::string(left));
-                        stack.push(Value::string(right));
+                        if self.gc.limits.max_bytes == usize::MAX {
+                            stack.push(Value::string(left));
+                            stack.push(Value::string(right));
+                        } else {
+                            // Consume this reachable string's reservation.
+                            // Prefixes reachable only through it can die now.
+                            self.string(crate::value::StringId(index));
+                        }
                     }
                 }
                 Kind::Symbol => {
@@ -858,7 +944,7 @@ impl Heap {
             if unit.is_dynamic()
                 && let Some(unit) = self.code.mark(unit)
             {
-                stack.extend(unit.atoms.iter().map(|&atom| Value::string(atom)));
+                stack.extend(unit.atoms().iter().map(|&atom| Value::string(atom)));
             }
             push_heap_values(stack, self.values.slice(record.constants));
             let children = &self.values.slice(record.children)[..record.child_count as usize];
@@ -928,18 +1014,16 @@ impl Heap {
             let tag = self.payloads.internals.get(payload).tag;
             match tag {
                 InternalTag::WeakMap | InternalTag::WeakSet => {
-                    let internal = self.payloads.internals.get(payload);
                     let width = if tag == InternalTag::WeakMap { 2 } else { 1 };
-                    let dead: Vec<usize> = internal
-                        .slots
-                        .chunks(width)
-                        .enumerate()
-                        .filter(|(_, entry)| !entry[0].is_empty() && !self.value_marked(entry[0]))
-                        .map(|(index, _)| index)
-                        .collect();
-                    let internal = self.payloads.internals.get_mut(payload);
-                    for entry in dead {
-                        super::table::tombstone(internal, entry);
+                    let entries = self.payloads.internals.get(payload).slots.len() / width;
+                    for entry in 0..entries {
+                        let key = self.payloads.internals.get(payload).slots[entry * width];
+                        if !key.is_empty() && !self.value_marked(key) {
+                            super::table::tombstone(
+                                self.payloads.internals.get_mut(payload),
+                                entry,
+                            );
+                        }
                     }
                 }
                 InternalTag::WeakRef => {
@@ -994,7 +1078,7 @@ impl Heap {
         self.ropes
             .retain(|&index, _| strings.is_marked(index) && strings.local(index).flat().is_none());
         let objects = &self.objects;
-        self.holey.retain(|&index| objects.is_marked(index));
+        self.holey.retain(|&index, ()| objects.is_marked(index));
         if let Some((error, _)) = &self.vm.unpositioned
             && !objects.is_marked(error.0)
         {
@@ -1002,6 +1086,7 @@ impl Heap {
         }
         self.prototypes.retain(|object, info| {
             if !objects.is_marked(object.0) {
+                self.dependent_bytes -= info.dependents.capacity() * size_of::<crate::ObjectId>();
                 return false;
             }
             info.dependents
@@ -1012,16 +1097,16 @@ impl Heap {
         let shapes = &mut self.shapes;
         self.shape_roots
             .retain(|_, shape| shapes.is_marked(shape.0));
-        let live: Vec<u32> = shapes
-            .live_indices()
-            .filter(|&index| shapes.is_marked(index))
-            .collect();
-        for index in live {
-            if shapes.get(index).transitions.is_empty() {
+        // The mark bitmap still covers every reachable shape. Walk it
+        // directly so pruning needs no temporary copy of the live indices.
+        for index in 0..shapes.slot_count() as u32 {
+            if !shapes.is_marked(index) || shapes.get(index).transitions.is_empty() {
                 continue;
             }
             let mut transitions = mem::take(&mut shapes.get_mut(index).transitions);
+            let before = transitions.owned_bytes();
             transitions.retain(|child| shapes.is_marked(child.0));
+            shapes.adjust_extra(before, transitions.owned_bytes());
             shapes.get_mut(index).transitions = transitions;
         }
     }
@@ -1040,39 +1125,52 @@ impl Heap {
     }
 
     fn sweep(&mut self) -> usize {
+        let room = &self.gc.room;
         let values = &mut self.values;
         values.begin_sweep();
-        let mut freed = self.objects.sweep(|_, header| {
+        let mut freed = self.objects.sweep_in(room, |_, header| {
             values.release(header.slots());
             values.release(header.elements());
         });
-        freed += self.payloads.bytecode.sweep(|_, bytecode| {
+        freed += self.payloads.bytecode.sweep_in(room, |_, bytecode| {
             values.release(bytecode.constants);
             values.release(bytecode.children);
         });
-        values.finish_sweep();
-        freed += self.payloads.functions.sweep(|_, _| {});
-        freed += self.payloads.internals.sweep(|_, _| {});
-        freed += self.shapes.sweep(|_, _| {});
+        values.finish_sweep_in(room);
+        freed += self.payloads.functions.sweep_in(room, |_, _| {});
+        let (buffers, external) = (
+            &mut self.payloads.buffer_bytes,
+            &mut self.payloads.external_bytes,
+        );
+        freed += self.payloads.internals.sweep_in(room, |_, record| {
+            *buffers -= record.data.buffer_bytes();
+            *external -= record.data.external_bytes();
+        });
+        freed += self.shapes.sweep_in(room, |_, _| {});
         let ics = &mut self.ics;
-        self.code.sweep(|unit| ics.release(unit));
+        self.code.sweep(room, |id, unit| ics.release(id, unit));
         // With no frame running, no loop holds a cache base: the dynamic
         // units' caches can move down, and the free end goes.
         if self.vm.frames.is_empty() {
             self.ics.compact(self.code.live_units());
         }
         self.ics.trim();
-        self.regexps.sweep();
+        self.regexps.sweep(room);
         let (rope_bytes, atoms) = (&self.rope_bytes, &mut self.atoms);
-        freed += self.strings.arena_mut().sweep(|index, record| {
-            rope_bytes.set(rope_bytes.get() - record.flattened_rope_bytes());
+        freed += self.strings.arena_mut().sweep_in(room, |index, record| {
+            // Flat strings only contribute their owned bytes to the arena.
+            if record.born_rope {
+                rope_bytes.set(rope_bytes.get() - record.flattened_rope_bytes());
+                self.deferred_ropes
+                    .set(self.deferred_ropes.get() - record.deferred_bytes());
+            }
             if record.is_atom {
                 atoms.remove(record.repr().content_hash(), crate::value::StringId(index));
             }
         });
-        freed += self.symbols.sweep(|_, _| {});
-        freed += self.bigints.sweep(|_, _| {});
-        freed += self.cells.sweep(|_, _| {});
+        freed += self.symbols.sweep_in(room, |_, _| {});
+        freed += self.bigints.sweep_in(room, |_, _| {});
+        freed += self.cells.sweep_in(room, |_, _| {});
         freed
     }
 
@@ -1115,18 +1213,6 @@ impl Heap {
         check("function", &self.payloads.functions);
         check("bytecode", &self.payloads.bytecode);
         check("internal", &self.payloads.internals);
-        // The internals' extra bytes are the host objects' external bytes,
-        // set at allocation and by `set_host_object_bytes` alone.
-        let internals = &self.payloads.internals;
-        let external: usize = internals
-            .live_indices()
-            .map(|index| super::arena::Record::extra_bytes(internals.get(index)))
-            .sum();
-        assert_eq!(
-            external,
-            internals.extra_bytes(),
-            "gc verify: the external bytes disagree with the live host objects"
-        );
         self.code.verify();
         self.regexps.verify();
         self.ics.verify_free();

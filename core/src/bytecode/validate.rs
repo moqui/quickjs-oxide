@@ -1,7 +1,7 @@
 //! The publication validator: run once per code unit, so the main loop can
 //! index registers, constants, children and targets without further checks.
-//! A failure is an internal error of the lowering, never a JavaScript
-//! exception.
+//! Validation failures are internal errors of the lowering. Publication
+//! can additionally fail to reserve the runtime storage for a valid unit.
 
 use core::fmt;
 
@@ -9,7 +9,12 @@ use super::{Capture, CodeUnit, Format, NO_SPILL, Opcode, flags};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValidateErrorKind {
+    /// Publication could not reserve storage for the code or its caches.
+    OutOfMemory,
     EmptyCode,
+    /// A read-only operand names an absent string or a runtime-local symbol.
+    #[cfg(feature = "static-code")]
+    ImageKey(u32),
     /// The last instruction falls through past the end of the code.
     FallsOffEnd,
     /// `register_count` is below `1 + parameters + locals`.
@@ -56,6 +61,9 @@ pub struct ValidateError {
 
 impl fmt::Display for ValidateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.kind == ValidateErrorKind::OutOfMemory {
+            return f.write_str("out of memory");
+        }
         write!(f, "invalid code unit: {:?}", self.kind)?;
         if let Some(at) = self.at {
             write!(f, " at {at}")?;
@@ -91,7 +99,7 @@ pub fn validate<'a>(
     if unit.has(flags::ARROW) && unit.has(flags::CONSTRUCTOR) {
         return fail(None, E::Flags);
     }
-    let positions = &unit.debug.positions;
+    let positions = unit.positions();
     if positions.windows(2).any(|pair| pair[0].pc >= pair[1].pc)
         || positions
             .last()
@@ -103,7 +111,7 @@ pub fn validate<'a>(
         let Some(child_unit) = published(child) else {
             return fail(Some(index as u32), E::UnpublishedChild(child.0));
         };
-        for capture in &child_unit.captures {
+        for capture in child_unit.captures.iter() {
             match *capture {
                 Capture::None => {}
                 Capture::Register(r) if (r as u32) < registers => {}
@@ -132,9 +140,7 @@ pub fn validate<'a>(
                 fail(at, E::Target(t))
             }
         };
-        if matches!(insn.op.format(), Format::Key | Format::AKey | Format::ABKey)
-            && insn.imm as usize >= unit.keys.len()
-        {
+        if insn.has_key() && !unit.holds_key(*insn) {
             return fail(at, E::Key(insn.imm));
         }
         match insn.op.format() {
@@ -255,7 +261,8 @@ pub fn validate<'a>(
         }
     }
 
-    for (index, handler) in unit.handlers.iter().enumerate() {
+    let handlers = unit.handlers();
+    for (index, handler) in handlers.iter().enumerate() {
         let at = Some(index as u32);
         if handler.start >= handler.end || handler.end > len {
             return fail(at, E::HandlerRange);
@@ -268,7 +275,7 @@ pub fn validate<'a>(
         }
         // Lookup takes the first covering entry, so an entry may only be
         // followed by entries that are disjoint from it or enclose it.
-        for later in &unit.handlers[index + 1..] {
+        for later in &handlers[index + 1..] {
             let disjoint = later.end <= handler.start || handler.end <= later.start;
             let encloses = later.start <= handler.start && handler.end <= later.end;
             if !disjoint && !encloses {

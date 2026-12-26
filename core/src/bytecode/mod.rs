@@ -12,17 +12,50 @@
 pub mod builder;
 pub(crate) mod call_plan;
 pub mod disasm;
+pub mod image;
 pub mod opcode;
+#[cfg(feature = "static-code")]
+mod static_code;
 pub mod validate;
 
-use alloc::{boxed::Box, vec, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, string::String, sync::Arc, vec, vec::Vec};
 use core::fmt;
 
 pub use self::builder::CodeBuilder;
 pub use self::disasm::disassemble;
 pub use self::opcode::{Format, Opcode};
+#[cfg(feature = "static-code")]
+pub use self::static_code::Instructions;
 pub use self::validate::{ValidateError, ValidateErrorKind};
+use crate::heap::HeapError;
 use crate::heap::atom::PropertyKey;
+
+/// Owned instruction storage, shared by the runtimes that loaded one code
+/// image. With `static-code`, the same field also accepts read-only
+/// instruction slices.
+#[cfg(not(feature = "static-code"))]
+pub type Instructions = Arc<[Insn]>;
+
+/// `items` for sharing; an empty table allocates nothing.
+fn shared<T>(items: Vec<T>) -> Arc<[T]>
+where
+    Arc<[T]>: Default,
+{
+    if items.is_empty() {
+        Default::default()
+    } else {
+        items.into()
+    }
+}
+
+/// `text` for sharing; an empty one allocates nothing.
+fn shared_str(text: String) -> Arc<str> {
+    if text.is_empty() {
+        Default::default()
+    } else {
+        text.into()
+    }
+}
 
 /// One register instruction. `a`, `b`, `c` are register operands or small
 /// counts; `imm` is a constant index, an absolute jump target, a key's bits,
@@ -59,6 +92,20 @@ impl Insn {
     #[inline]
     pub const fn short(self) -> i16 {
         (self.b as u16 | (self.c as u16) << 8) as i16
+    }
+
+    /// Whether `imm` names a property key.
+    #[inline]
+    pub const fn has_key(self) -> bool {
+        matches!(self.op.format(), Format::Key | Format::AKey | Format::ABKey)
+    }
+
+    /// The `imm` field of a resolved instruction
+    /// ([`CodeUnit::instruction`]) read as a property key. A stored one holds
+    /// an index instead ([`CodeUnit::key`]).
+    #[inline]
+    pub const fn key(self) -> PropertyKey {
+        PropertyKey::from_raw(self.imm)
     }
 
     /// The cache site of an instruction that has one: `c` for `GetField` and
@@ -185,12 +232,13 @@ pub enum Capture {
 /// [`CodeUnit::spill_register`] of a unit without a spill scope.
 pub const NO_SPILL: u16 = u16::MAX;
 
-/// Source information kept for the disassembler and error messages.
+/// Tables needed by the exception paths, diagnostics and dynamic code.
+/// A stripped function can keep its name without allocating any of these.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DebugInfo {
-    pub name: Box<str>,
+pub struct UnitMetadata {
+    pub handlers: Box<[Handler]>,
     /// The script or module the function belongs to, for `import()`.
-    pub filename: Option<alloc::sync::Arc<str>>,
+    pub filename: Option<Arc<str>>,
     /// Where the instructions came from, sorted by `pc`: each entry holds
     /// for its instruction and the ones after it up to the next. Empty when
     /// the producer recorded none.
@@ -198,6 +246,14 @@ pub struct DebugInfo {
     /// The one-based line and column of the function's definition, for
     /// `Function.prototype.lineNumber` and `columnNumber`.
     pub definition: Option<(u32, u32)>,
+    /// The function's source text, for `Function.prototype.toString`, in
+    /// WTF-8 (a lone surrogate of `Function` constructor source is kept as
+    /// its three-byte form, as QuickJS's `JS_ToCStringLen2` keeps it).
+    pub source: Option<Box<[u8]>>,
+    /// Sorted indices of the calls written as a direct `eval`, which runs as
+    /// indirect eval: a backtrace lists no native frame for them, as QuickJS's
+    /// direct eval has none.
+    pub direct_eval_sites: Box<[u32]>,
 }
 
 /// A one-based source line and column, from instruction `pc` on.
@@ -208,13 +264,23 @@ pub struct SourcePosition {
     pub column: u32,
 }
 
-impl DebugInfo {
-    /// The line and column of the instruction at `pc`, as QuickJS's
-    /// `find_line_num` reads its table: the last entry at or before it.
-    pub fn position(&self, pc: u32) -> Option<(u32, u32)> {
-        let after = self.positions.partition_point(|entry| entry.pc <= pc);
-        let entry = self.positions[..after].last()?;
-        Some((entry.line, entry.column))
+impl UnitMetadata {
+    fn into_optional(self) -> Option<Arc<Self>> {
+        (!self.handlers.is_empty()
+            || self.filename.is_some()
+            || !self.positions.is_empty()
+            || self.definition.is_some()
+            || self.source.is_some()
+            || !self.direct_eval_sites.is_empty())
+        .then(|| Arc::new(self))
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + core::mem::size_of_val(&*self.handlers)
+            + core::mem::size_of_val(&*self.positions)
+            + self.source.as_ref().map_or(0, |source| source.len())
+            + core::mem::size_of_val(&*self.direct_eval_sites)
     }
 }
 
@@ -225,11 +291,12 @@ impl DebugInfo {
 /// temporaries up to `register_count`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeUnit {
-    /// The instructions; a key operand is an index into [`CodeUnit::keys`].
-    /// They name nothing of the runtime, so every runtime that loaded the
-    /// unit from one code image shares them (one hop from the unit, as the
-    /// loop reads them at every frame entry).
-    pub code: alloc::sync::Arc<[Insn]>,
+    /// The instructions as they are stored; a key operand is an index into
+    /// [`CodeUnit::keys`] ([`Self::instruction`] gives resolved keys). They
+    /// name nothing of the runtime, so every runtime that loaded the unit
+    /// from one code image shares them (one hop from the unit, as the loop
+    /// reads them at every frame entry).
+    pub code: Instructions,
     pub register_count: u16,
     pub parameter_count: u16,
     pub local_count: u16,
@@ -245,98 +312,154 @@ pub struct CodeUnit {
     pub spill_register: u16,
     /// The slots of the spill scope.
     pub spill_slots: u16,
-    /// The unit's first entry in the cache store, reserved when the unit is
-    /// first entered ([`IC_UNRESERVED`] until then): a function that never
-    /// runs holds no cache entries.
-    pub ic_base: core::cell::Cell<u32>,
+    /// A published unit can be borrowed across heap calls. Only the cache
+    /// allocator changes this offset, once, after reserving the full range.
+    pub(crate) ic_base: core::cell::Cell<u32>,
     /// Cache sites, numbered by [`CodeBuilder::finish`](builder::CodeBuilder::finish).
     pub ic_count: u32,
     /// Inner functions, by `MakeClosure` index. Published before the unit.
     pub children: Box<[CodeUnitId]>,
+    /// The cells a closure over this unit captures, from the frame that
+    /// creates it; `LoadCaptured` indexes them.
+    pub captures: Arc<[Capture]>,
+    /// The name for diagnostics, also present in stripped images. It can
+    /// differ from the inferred name of the function object.
+    pub debug_name: Arc<str>,
     /// The function's `name` (an atom), or `None` for `""`.
     pub name_atom: Option<crate::value::StringId>,
     /// The function's `length`.
     pub length: u16,
     /// The atoms a dynamic unit keeps alive ([`CodeUnit::key_atoms`]), set
     /// when it is published; empty for a static unit, whose atoms are
-    /// pinned.
-    pub atoms: Box<[crate::value::StringId]>,
+    /// pinned. On the unit and not in the metadata, which runtimes share.
+    pub(crate) atoms: Box<[crate::value::StringId]>,
     /// The property keys the instructions name: an instruction of a key
     /// format holds an index into this table in `imm` ([`CodeUnit::key`]),
-    /// so the instructions name nothing of the runtime and are shared in
-    /// the body. A unit loaded from a code image shares the image's table
-    /// when its keys are the process's shared atoms
-    /// ([`crate::image`]'s key tables).
-    pub keys: alloc::sync::Arc<[PropertyKey]>,
-    /// The tables that name nothing of a runtime, shared by every runtime
-    /// that loaded the unit from one code image ([`crate::image`]); the
-    /// unit reads them as its own fields ([`CodeUnit`] derefs to them).
-    pub body: alloc::sync::Arc<UnitBody>,
+    /// so the instructions name nothing of the runtime. A unit loaded from a
+    /// code image shares the image's table when its keys are the process's
+    /// shared atoms ([`crate::image`]'s key tables). Empty for instructions
+    /// borrowed from a static image, which index the image's own table.
+    pub keys: Arc<[PropertyKey]>,
+    /// Absent for a stripped static unit with no handlers or direct eval.
+    /// It names nothing of a runtime either: every runtime that loaded the
+    /// unit from one code image ([`crate::image`]) shares it.
+    pub(crate) metadata: Option<Arc<UnitMetadata>>,
 }
 
-/// The parts of a unit that name nothing of a runtime: held once for every
-/// runtime that runs the unit.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct UnitBody {
-    pub handlers: Box<[Handler]>,
-    /// The cells a closure over this unit captures, from the frame that
-    /// creates it; `LoadCaptured` indexes them.
-    pub captures: Box<[Capture]>,
-    pub debug: DebugInfo,
-    /// The function's source text, for `Function.prototype.toString`, in
-    /// WTF-8 (a lone surrogate of `Function` constructor source is kept as
-    /// its three-byte form, as QuickJS's `JS_ToCStringLen2` keeps it).
-    pub source: Option<Box<[u8]>>,
-    /// Sorted indices of the calls written as a direct `eval`, which runs as
-    /// indirect eval: a backtrace lists no native frame for them, as QuickJS's
-    /// direct eval has none.
-    pub direct_eval_sites: Box<[u32]>,
-}
-
-impl UnitBody {
-    /// Bytes the tables hold.
-    pub fn bytes(&self) -> usize {
-        size_of::<UnitBody>()
-            + core::mem::size_of_val(&*self.handlers)
-            + core::mem::size_of_val(&*self.captures)
-            + core::mem::size_of_val(&*self.debug.positions)
-            + self.debug.name.len()
-            + self.source.as_ref().map_or(0, |source| source.len())
-            + core::mem::size_of_val(&*self.direct_eval_sites)
+impl CodeUnit {
+    /// Access the optional tables without creating them.
+    pub fn metadata(&self) -> Option<&UnitMetadata> {
+        self.metadata.as_deref()
     }
-}
 
-impl core::ops::Deref for CodeUnit {
-    type Target = UnitBody;
+    /// Create the tables when editing an unpublished unit.
+    pub fn metadata_mut(&mut self) -> &mut UnitMetadata {
+        Arc::make_mut(self.metadata.get_or_insert_default())
+    }
 
+    pub fn handlers(&self) -> &[Handler] {
+        self.metadata().map_or(&[], |m| &m.handlers)
+    }
+
+    pub fn positions(&self) -> &[SourcePosition] {
+        self.metadata().map_or(&[], |m| &m.positions)
+    }
+
+    /// The line and column of the last position at or before `pc`.
+    pub fn position(&self, pc: u32) -> Option<(u32, u32)> {
+        let positions = self.positions();
+        let after = positions.partition_point(|entry| entry.pc <= pc);
+        let entry = positions[..after].last()?;
+        Some((entry.line, entry.column))
+    }
+
+    pub fn filename(&self) -> Option<&str> {
+        self.metadata()?.filename.as_deref()
+    }
+
+    pub fn definition(&self) -> Option<(u32, u32)> {
+        self.metadata()?.definition
+    }
+
+    pub fn source(&self) -> Option<&[u8]> {
+        self.metadata()?.source.as_deref()
+    }
+
+    pub fn direct_eval_sites(&self) -> &[u32] {
+        self.metadata().map_or(&[], |m| &m.direct_eval_sites)
+    }
+
+    pub fn atoms(&self) -> &[crate::value::StringId] {
+        &self.atoms
+    }
+
+    /// First entry in this runtime's inline-cache store, or `None` while
+    /// an image function's cache range is deferred.
+    #[inline]
+    pub fn ic_base(&self) -> Option<u32> {
+        let base = self.ic_base.get();
+        (base != u32::MAX).then_some(base)
+    }
+
+    /// Every frame has a cache range before it starts executing. Resuming
+    /// a frame keeps that range, even after a collection.
     #[inline(always)]
-    fn deref(&self) -> &UnitBody {
-        &self.body
-    }
-}
-
-impl CodeUnit {
-    /// The body to fill in while the unit is built (unshared then).
-    pub fn body_mut(&mut self) -> &mut UnitBody {
-        alloc::sync::Arc::make_mut(&mut self.body)
+    pub(crate) fn active_ic_base(&self) -> usize {
+        debug_assert!(self.ic_base().is_some());
+        self.ic_base.get() as usize
     }
 
-    /// Bytes the unit holds itself, without its body or its cache entries.
-    pub fn own_bytes(&self) -> usize {
-        size_of::<CodeUnit>()
-            + self.own_keys_bytes()
-            + core::mem::size_of_val(&*self.children)
-            + core::mem::size_of_val(&*self.atoms)
+    /// The instruction at `pc` with keys resolved in the publishing runtime.
+    pub fn instruction(&self, pc: usize) -> Option<Insn> {
+        self.code.get(pc).map(|&insn| self.resolve(insn))
     }
-}
 
-impl CodeUnit {
-    /// The bytes of the key table when it is the unit's alone.
-    pub fn own_keys_bytes(&self) -> usize {
-        if alloc::sync::Arc::strong_count(&self.keys) == 1 {
-            core::mem::size_of_val(&*self.keys)
-        } else {
-            0
+    /// All instructions with keys resolved in the publishing runtime.
+    pub fn instructions(&self) -> impl ExactSizeIterator<Item = Insn> + '_ {
+        self.code.iter().map(|&insn| self.resolve(insn))
+    }
+
+    /// `insn` with the key it names, if it names one, in `imm`
+    /// ([`Insn::key`]).
+    pub(crate) fn resolve(&self, insn: Insn) -> Insn {
+        if !insn.has_key() {
+            return insn;
+        }
+        Insn {
+            imm: self.key(insn).raw(),
+            ..insn
+        }
+    }
+
+    /// Whether the key operand of `insn` is in range.
+    pub(crate) fn holds_key(&self, insn: Insn) -> bool {
+        #[cfg(feature = "static-code")]
+        if let Some(keys) = self.code.image_keys() {
+            return static_code::in_range(insn, keys);
+        }
+        (insn.imm as usize) < self.keys.len()
+    }
+
+    /// The instructions and the key table they index, neither borrowed from
+    /// a static image: the unit's own, or a copy of the borrowed ones.
+    pub(crate) fn owned_code(&self) -> (Arc<[Insn]>, Arc<[PropertyKey]>) {
+        #[cfg(feature = "static-code")]
+        let Some(code) = self.code.owned() else {
+            let mut code: Vec<Insn> = self.instructions().collect();
+            let keys = builder::key_table(&mut code);
+            return (code.into(), shared(keys));
+        };
+        #[cfg(not(feature = "static-code"))]
+        let code = &self.code;
+        (Arc::clone(code), Arc::clone(&self.keys))
+    }
+
+    /// Replaces borrowed instructions by the unit's own copy.
+    #[cfg(feature = "static-code")]
+    pub(crate) fn own_code(&mut self) {
+        if self.code.owned().is_none() {
+            let (code, keys) = self.owned_code();
+            (self.code, self.keys) = (code.into(), keys);
         }
     }
 
@@ -356,9 +479,6 @@ impl CodeUnit {
         self.flags & flag != 0
     }
 }
-
-/// [`CodeUnit::ic_base`] of a unit not yet entered.
-pub const IC_UNRESERVED: u32 = u32::MAX;
 
 /// Marks a [`CodeUnitId`] of a unit compiled at run time, which the heap
 /// owns.
@@ -414,7 +534,7 @@ pub struct CodeStore {
 }
 
 /// A published unit with the short completion planned for it at publication.
-struct StoredUnit {
+pub(crate) struct StoredUnit {
     unit: CodeUnit,
     call: call_plan::CallPlan,
 }
@@ -465,17 +585,14 @@ impl CodeStore {
     /// [`Runtime::publish`](crate::Runtime::publish) reserves them.
     pub fn publish(&self, unit: CodeUnit) -> Result<CodeUnitId, ValidateError> {
         validate::validate(&unit, &|id| self.lookup(id))?;
-        match self.push(unit) {
-            Ok(id) => Ok(id),
-            Err(_) => panic!("code store overflow"),
-        }
+        Ok(self.push(unit).expect("code store overflow"))
     }
 
-    /// Appends a validated unit, to the overflow; gives it back when the
-    /// overflow is full.
-    pub(crate) fn push(&self, unit: CodeUnit) -> Result<CodeUnitId, CodeUnit> {
+    /// Appends a validated unit, to the overflow; `None` when the
+    /// overflow is full ([`CodeStore::has_room`]).
+    pub(crate) fn push(&self, unit: CodeUnit) -> Option<CodeUnitId> {
         if !self.has_room() {
-            return Err(unit);
+            return None;
         }
         let index = self.overflow.len.get() as usize;
         let id = (self.units.len() + index) as u32;
@@ -485,7 +602,57 @@ impl CodeStore {
             unreachable!("an overflow cell is filled once");
         }
         self.overflow.len.set(index as u32 + 1);
-        Ok(CodeUnitId(id))
+        Some(CodeUnitId(id))
+    }
+
+    /// A store of `units`, for the image decoder.
+    pub(crate) fn with_units(units: Vec<StoredUnit>) -> CodeStore {
+        CodeStore {
+            units,
+            overflow: Overflow::default(),
+        }
+    }
+
+    /// Validates `unit` and appends it to the settled units: for a store no
+    /// one else holds.
+    pub(crate) fn publish_settled(&mut self, unit: CodeUnit) -> Result<CodeUnitId, ValidateError> {
+        validate::validate(&unit, &|id| self.lookup(id))?;
+        Ok(self.push_settled(unit))
+    }
+
+    /// Makes room for `count` units an image is about to append.
+    pub(crate) fn reserve(store: &mut Rc<CodeStore>, count: usize) -> Result<(), HeapError> {
+        let Some(store) = Rc::get_mut(store) else {
+            return if store.overflow.len.get() as usize + count <= CHUNK * CHUNKS {
+                Ok(())
+            } else {
+                Err(HeapError::OutOfMemory)
+            };
+        };
+        // An empty store is replaced by the image's.
+        if store.is_empty() {
+            return Ok(());
+        }
+        store
+            .units
+            .try_reserve(count)
+            .map_err(|_| HeapError::OutOfMemory)
+    }
+
+    /// Appends the units of an image's private store, for which
+    /// [`CodeStore::reserve`] made room.
+    pub(crate) fn append(store: &mut Rc<CodeStore>, mut image: CodeStore) {
+        if let Some(store) = Rc::get_mut(store) {
+            if store.is_empty() {
+                *store = image;
+            } else {
+                store.units.append(&mut image.units);
+            }
+            return;
+        }
+        for stored in image.units {
+            store.push(stored.unit).expect("room in the overflow");
+        }
     }
 
     /// Whether [`CodeStore::push`] has room.
@@ -583,6 +750,24 @@ impl CodeStore {
         self.units.len() + self.overflow.len.get() as usize
     }
 
+    pub(crate) fn header_bytes(&self) -> usize {
+        let chunks = self.overflow.chunks.iter().map_while(|chunk| chunk.get());
+        self.units.capacity() * size_of::<StoredUnit>()
+            + chunks
+                .map(|cells| core::mem::size_of_val(&**cells))
+                .sum::<usize>()
+    }
+
+    /// Logical instruction bytes executed from static slices. A slice
+    /// published twice counts twice, just as in the memory report.
+    #[cfg(feature = "static-code")]
+    pub fn borrowed_instruction_bytes(&self) -> usize {
+        self.units()
+            .filter_map(|(_, unit)| unit.code.borrowed())
+            .map(core::mem::size_of_val)
+            .fold(0, usize::saturating_add)
+    }
+
     /// Every unit with its id, in publication order.
     pub fn units(&self) -> impl Iterator<Item = (CodeUnitId, &CodeUnit)> {
         (0..self.len() as u32).map(|index| (CodeUnitId(index), self.get(CodeUnitId(index))))
@@ -654,6 +839,10 @@ impl CodeUnit {
     /// The property key `insn` names (an instruction of a key format).
     #[inline(always)]
     pub fn key(&self, insn: Insn) -> PropertyKey {
+        #[cfg(feature = "static-code")]
+        if let Some(keys) = self.code.image_keys() {
+            return static_code::resolve(insn, keys);
+        }
         self.keys[insn.imm as usize]
     }
 
@@ -666,32 +855,64 @@ impl CodeUnit {
         atoms.into()
     }
 
-    /// Every atom the key table names, and the function's name.
+    /// Every atom the instructions name as a property key, and the
+    /// function's name.
     pub(crate) fn key_atom_uses(&self) -> impl Iterator<Item = crate::value::StringId> + '_ {
         use crate::heap::atom::KeyKind;
-        self.keys
-            .iter()
-            .filter_map(|key| match key.kind() {
-                KeyKind::String(id) => Some(id),
-                _ => None,
-            })
-            .chain(self.name_atom)
+        let keys = self.keys.iter().copied();
+        #[cfg(feature = "static-code")]
+        let keys = keys.chain(
+            self.code
+                .iter()
+                .filter(|insn| self.code.image_keys().is_some() && insn.has_key())
+                .map(|&insn| self.key(insn)),
+        );
+        keys.filter_map(|key| match key.kind() {
+            KeyKind::String(id) => Some(id),
+            _ => None,
+        })
+        .chain(self.name_atom)
     }
 
-    /// Bytes the unit holds: its instructions, tables, positions, source
-    /// text and cache entries. A dynamic unit charges them to the heap.
+    /// Bytes the unit holds in instructions, tables, positions and source
+    /// text. Cache storage is charged separately by the heap's IcStore.
     pub fn bytes(&self) -> usize {
-        self.own_bytes() + self.shared_bytes() + self.ic_count as usize * crate::vm::ic::ENTRY_BYTES
+        size_of::<CodeUnit>()
+            + core::mem::size_of_val(&*self.keys)
+            + core::mem::size_of_val(&*self.children)
+            + core::mem::size_of_val(&*self.atoms)
+            + self.shared_bytes()
     }
 
-    /// Bytes of what a code image shares: the instructions and the body.
-    pub fn shared_bytes(&self) -> usize {
-        core::mem::size_of_val(&*self.code) + self.body.bytes()
+    /// Bytes of what the units loaded from one code image share: the
+    /// instructions, captures, name and metadata.
+    pub(crate) fn shared_bytes(&self) -> usize {
+        core::mem::size_of_val(&*self.code) + self.shared_table_bytes()
     }
 
-    /// Whether the instructions and the body are this unit's alone.
-    pub fn owns_shared(&self) -> bool {
-        alloc::sync::Arc::strong_count(&self.body) == 1
-            && alloc::sync::Arc::strong_count(&self.code) == 1
+    pub(crate) fn shared_table_bytes(&self) -> usize {
+        core::mem::size_of_val(&*self.captures)
+            + self.debug_name.len()
+            + self.metadata().map_or(0, UnitMetadata::bytes)
+    }
+
+    /// Bytes of the tables that are the runtime's alone.
+    pub(crate) fn own_table_bytes(&self) -> usize {
+        let keys = if Arc::strong_count(&self.keys) == 1 {
+            core::mem::size_of_val(&*self.keys)
+        } else {
+            0
+        };
+        keys + core::mem::size_of_val(&*self.children) + core::mem::size_of_val(&*self.atoms)
+    }
+
+    /// The address of the instructions when a code image or another runtime
+    /// shares them, to count them once.
+    pub(crate) fn shared_code(&self) -> Option<*const Insn> {
+        #[cfg(feature = "static-code")]
+        let code = self.code.owned()?;
+        #[cfg(not(feature = "static-code"))]
+        let code = &self.code;
+        (Arc::strong_count(code) > 1).then(|| code.as_ptr())
     }
 }

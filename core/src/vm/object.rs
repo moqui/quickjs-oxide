@@ -157,10 +157,37 @@ pub(crate) fn materialize_for(
     Ok(())
 }
 
+/// A builtin keeps its keys and data-property attributes even before the
+/// function exists. Only a read that needs the value resolves the method.
+#[inline]
+pub(crate) fn materialize_value(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    key: PropertyKey,
+) -> Result<(), Throw> {
+    if cx.realm.lazy_builtins && cx.heap.is_dictionary(object) {
+        return crate::builtins::materialize_method(cx, object, key);
+    }
+    materialize_for(cx, object, key)
+}
+
 // ---- [[GetOwnProperty]] ----
 
 /// The own property `key` of `object` as a complete descriptor.
 pub(crate) fn get_own_property(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    key: PropertyKey,
+) -> Result<Option<Descriptor>, Throw> {
+    if cx.realm.lazy_builtins && cx.heap.is_dictionary(object) {
+        crate::builtins::materialize_method(cx, object, key)?;
+    }
+    get_own_attributes(cx, object, key)
+}
+
+/// As [`get_own_property`] for operations that inspect only the attributes.
+/// The value of a deferred method is unspecified here.
+pub(crate) fn get_own_attributes(
     cx: &mut Cx<'_>,
     object: ObjectId,
     key: PropertyKey,
@@ -235,8 +262,9 @@ fn string_index(
     )))
 }
 
-/// `OrdinaryGetOwnProperty`, which never runs JavaScript. `key` is not a
-/// pending closure property ([`materialize_for`]).
+/// `OrdinaryGetOwnProperty`, which never runs JavaScript. Resolve pending
+/// closures first ([`materialize_for`]). A reader of the descriptor's
+/// value must also resolve deferred methods ([`materialize_value`]).
 pub(crate) fn ordinary_get_own(
     cx: &Cx<'_>,
     object: ObjectId,
@@ -416,6 +444,15 @@ pub(crate) fn ordinary_define(
     descriptor: &Descriptor,
 ) -> Result<bool, Throw> {
     materialize(cx, object)?;
+    // All pending methods start configurable. Replacing one outright
+    // needs no function. A partial descriptor must retain the old value.
+    if cx.realm.lazy_builtins
+        && descriptor.value.is_none()
+        && !descriptor.is_accessor()
+        && cx.heap.is_dictionary(object)
+    {
+        crate::builtins::materialize_method(cx, object, key)?;
+    }
     let current = ordinary_get_own(cx, object, key);
     let extensible = cx.heap.header(object).has(flags::EXTENSIBLE);
     if !compatible(cx, extensible, descriptor, current.as_ref()) {
@@ -794,33 +831,29 @@ fn arguments_define(
     }
     let mut complete = merge(&current, descriptor);
     let unmap = descriptor.is_accessor() || descriptor.writable == Some(false);
-    if !descriptor.is_accessor()
-        && let Some(value) = descriptor.value
-    {
-        cx.heap.scope_set(cell, 0, 0, value);
-    }
+    // Finish every fallible descriptor edit before writing through to
+    // the parameter or breaking its mapping. Neither step can then fail.
     if !unmap && complete.flags() == PropertyFlags::DEFAULT {
         if cx.heap.lookup_own(object, key).is_some() {
             cx.heap
                 .delete_property(object, key)
                 .map_err(|error| heap_error(cx, error))?;
         }
-        return Ok(true);
+    } else {
+        if !complete.is_accessor() && complete.value.is_none() {
+            complete.value = Some(cx.heap.scope_get(cell, 0, 0));
+        }
+        let exists = cx.heap.lookup_own(object, key).is_some();
+        store(cx, object, key, exists, &complete)?;
     }
-    if !complete.is_accessor() && complete.value.is_none() {
-        complete.value = Some(cx.heap.scope_get(cell, 0, 0));
+    if !descriptor.is_accessor()
+        && let Some(value) = descriptor.value
+    {
+        cx.heap.scope_set(cell, 0, 0, value);
     }
     if unmap {
         arguments::unmap(cx.heap, object, index);
     }
-    // A named property holds the attributes (and the value once unmapped).
-    if !cx.heap.header(object).has(flags::SPARSE) {
-        cx.heap
-            .make_sparse(object)
-            .map_err(|error| heap_error(cx, error))?;
-    }
-    let exists = cx.heap.lookup_own(object, key).is_some();
-    store(cx, object, key, exists, &complete)?;
     Ok(true)
 }
 
@@ -888,7 +921,7 @@ pub(crate) fn get(
 ) -> Result<Value, Throw> {
     let mut current = object;
     loop {
-        materialize_for(cx, current, key)?;
+        materialize_value(cx, current, key)?;
         let descriptor = match cx.heap.object_kind(current) {
             ObjectKind::Proxy => return proxy::get(cx, current, key, receiver),
             ObjectKind::HostExotic => {
@@ -997,7 +1030,7 @@ pub(crate) fn set(
     let mark = cx.heap.roots().mark();
     root(cx, value);
     root(cx, Value::object(receiver));
-    let result = (|| match get_own_property(cx, receiver, key)? {
+    let result = (|| match get_own_attributes(cx, receiver, key)? {
         Some(existing) => {
             if existing.is_accessor() || existing.writable == Some(false) {
                 return Ok(false);
@@ -1067,18 +1100,25 @@ pub(crate) fn ordinary_delete(
                 {
                     return Ok(false);
                 }
-                arguments::unmap(heap, object, index);
-                if heap.lookup_own(object, key).is_some() {
-                    heap.delete_property(object, key)
+                slow_arguments(cx, object)?;
+                if cx.heap.lookup_own(object, key).is_some() {
+                    cx.heap
+                        .delete_property(object, key)
                         .map_err(|error| heap_error(cx, error))?;
                 }
-                slow_arguments(cx, object)?;
+                arguments::unmap(cx.heap, object, index);
                 return Ok(true);
             }
             if !heap.get_element(object, index).is_empty() {
-                heap.set_element(object, index, Value::EMPTY)
-                    .map_err(|error| heap_error(cx, error))?;
-                slow_arguments(cx, object)?;
+                if heap.object_kind(object) == ObjectKind::Arguments {
+                    slow_arguments(cx, object)?;
+                    cx.heap
+                        .delete_property(object, key)
+                        .map_err(|error| heap_error(cx, error))?;
+                } else {
+                    heap.set_element(object, index, Value::EMPTY)
+                        .map_err(|error| heap_error(cx, error))?;
+                }
                 return Ok(true);
             }
         }
@@ -1513,7 +1553,7 @@ pub(crate) fn has_own_property(
     object: ObjectId,
     key: PropertyKey,
 ) -> Result<bool, Throw> {
-    Ok(get_own_property(cx, object, key)?.is_some())
+    Ok(get_own_attributes(cx, object, key)?.is_some())
 }
 
 /// `LengthOfArrayLike`: `ToLength(Get(O, "length"))`.
@@ -1799,13 +1839,38 @@ pub(crate) fn array_from_list(cx: &mut Cx<'_>, list: &[Value]) -> Result<ObjectI
     Ok(array)
 }
 
+/// How many element slots [`array_create`] reserves up front. A length
+/// says nothing about how many elements will be written (`new Array(2**32 -
+/// 1)` writes none), so the storage only starts at this size.
+pub(crate) const ARRAY_CREATE_RESERVE: u32 = 1 << 16;
+
 /// `ArrayCreate(length)` with `%Array.prototype%`.
+///
+/// The array's length is `length` but its element storage holds only
+/// `min(length, ARRAY_CREATE_RESERVE)` slots; the rest are holes with no
+/// storage behind them. Every write must go through a path that grows the
+/// storage ([`Heap::set_element`](crate::heap::Heap::set_element),
+/// `CreateDataProperty`, ...): a raw `heap.values.set` past the reserve
+/// lands in another object's slots. A caller that knows how many elements
+/// it will write uses [`array_create_with_capacity`] instead.
 pub(crate) fn array_create(cx: &mut Cx<'_>, length: u64) -> Result<ObjectId, Throw> {
+    let capacity = length.min(u64::from(ARRAY_CREATE_RESERVE)) as u32;
+    array_create_with_capacity(cx, length, capacity)
+}
+
+/// `ArrayCreate(length)` with storage for exactly `capacity` elements
+/// (`capacity <= length`), so indices below `capacity` may be written
+/// straight into the element range.
+pub(crate) fn array_create_with_capacity(
+    cx: &mut Cx<'_>,
+    length: u64,
+    capacity: u32,
+) -> Result<ObjectId, Throw> {
     if length > u64::from(u32::MAX) {
         return Err(error::range_error(cx, "invalid array length"));
     }
+    debug_assert!(u64::from(capacity) <= length);
     let prototype = cx.realm.intrinsic(Intrinsic::ArrayPrototype);
-    let capacity = (length as u32).min(1 << 16);
     let array = cx
         .heap
         .alloc_array(Some(prototype), capacity)
@@ -1999,7 +2064,7 @@ pub(crate) fn enumerable_own_keys(
         if matches!(key.kind(), KeyKind::Symbol(_)) {
             continue;
         }
-        if let Some(descriptor) = get_own_property(cx, object, key)?
+        if let Some(descriptor) = get_own_attributes(cx, object, key)?
             && descriptor.enumerable == Some(true)
         {
             keys.push(key);
@@ -2026,7 +2091,7 @@ pub(crate) fn copy_own_enumerable(
         if excluded.contains(&key) {
             continue;
         }
-        if !get_own_property(cx, from, key)?.is_some_and(|d| d.enumerable == Some(true)) {
+        if !get_own_attributes(cx, from, key)?.is_some_and(|d| d.enumerable == Some(true)) {
             continue;
         }
         let value = get(cx, from, key, Value::object(from))?;
@@ -2071,4 +2136,65 @@ pub(crate) fn unsupported(cx: &mut Cx<'_>, construct: &str) -> Throw {
         ErrorKind::Internal,
         &format!("unsupported: {construct}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Runtime, RuntimeOptions};
+
+    #[test]
+    fn a_failed_arguments_edit_preserves_the_parameter_and_mapping() {
+        let mut rt = Runtime::new(RuntimeOptions::default()).unwrap();
+        let mut cx = rt.cx();
+        let heap = &mut *cx.heap;
+        let cell = heap.alloc_scope(None, 1).unwrap();
+        heap.roots().push(Value::object(cell.object()));
+        heap.scope_set(cell, 0, 0, Value::int32(7));
+        let scope = heap.alloc_scope(None, 2).unwrap();
+        heap.roots().push(Value::object(scope.object()));
+        heap.scope_set(scope, 0, 0, Value::int32(1));
+        heap.scope_set(scope, 0, 1, Value::object(cell.object()));
+        let args = heap
+            .alloc_object_with_elements(ObjectKind::Arguments, None, 4, 0)
+            .unwrap();
+        heap.set_payload(args, scope.object().index());
+        heap.roots().push(Value::object(args));
+        let key = PropertyKey::index(0).unwrap();
+        heap.make_sparse(args).unwrap();
+        heap.add_property(
+            args,
+            key,
+            PropertyFlags::data(true, false, true),
+            Value::int32(7),
+        )
+        .unwrap();
+        heap.collect();
+        heap.gc_mut().limits.max_bytes = heap.bytes();
+        // Returning to default attributes removes a named descriptor. An
+        // accessor needs two slots and ends the mapping on success.
+        let data = Descriptor::plain(Value::int32(42));
+        let accessor = Descriptor {
+            get: Some(Value::UNDEFINED),
+            ..Descriptor::default()
+        };
+        for desc in [&data, &accessor] {
+            assert_eq!(
+                arguments_define(&mut cx, args, key, desc).unwrap_err().0,
+                error::oom(cx.realm).0
+            );
+            assert_eq!(arguments::mapped_cell(cx.heap, args, 0), Some(cell));
+            assert_eq!(cx.heap.scope_get(cell, 0, 0), Value::int32(7));
+        }
+        assert_eq!(
+            ordinary_delete(&mut cx, args, key).unwrap_err().0,
+            error::oom(cx.realm).0
+        );
+        assert_eq!(arguments::mapped_cell(cx.heap, args, 0), Some(cell));
+        cx.heap.gc_mut().limits.max_bytes = usize::MAX;
+        assert!(arguments_define(&mut cx, args, key, &data).unwrap());
+        assert_eq!(cx.heap.scope_get(cell, 0, 0), Value::int32(42));
+        assert!(ordinary_delete(&mut cx, args, key).unwrap());
+        assert_eq!(arguments::mapped_cell(cx.heap, args, 0), None);
+    }
 }

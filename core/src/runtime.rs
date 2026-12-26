@@ -150,7 +150,7 @@ macro_rules! names {
         impl Names {
             fn new(heap: &mut Heap) -> Result<Names, HeapError> {
                 Ok(Names {
-                    $($field: heap.intern($text)?,)*
+                    $($field: heap.intern_static($text)?,)*
                 })
             }
         }
@@ -243,7 +243,7 @@ macro_rules! well_known {
             fn new(heap: &mut Heap) -> Result<WellKnown, HeapError> {
                 Ok(WellKnown {
                     $($field: {
-                        let description = heap.intern($text)?;
+                        let description = heap.intern_static($text)?;
                         let symbol = heap.alloc_symbol(Some(description), false)?;
                         heap.add_fixed_root(Value::symbol(symbol));
                         symbol
@@ -287,6 +287,9 @@ impl WellKnown {
 /// The single realm of a runtime. Its objects are fixed roots of the heap.
 pub struct Realm {
     global: ObjectId,
+    /// Whether the installer may defer builtin method functions.
+    pub(crate) lazy_builtins: bool,
+    pub(crate) lazy_image_caches: bool,
     /// Cells so the builtins can record the intrinsics they create while the
     /// realm is shared (installation runs with a `Cx`); each is a fixed root.
     intrinsics: [core::cell::Cell<ObjectId>; Intrinsic::COUNT],
@@ -378,9 +381,16 @@ impl From<HeapLimits> for RuntimeOptions {
 #[non_exhaustive]
 pub struct RuntimeConfig {
     pub options: RuntimeOptions,
-    /// Grow arena and value storage by smaller steps, trading more
-    /// reallocations for less spare capacity. Independent of GC frequency.
+    /// Grow arena and value storage by smaller steps and keep one such
+    /// step when trimming free tails. Start the shared property read cache
+    /// at 256 entries and grow it on collisions. Independent of GC policy.
     pub compact_growth: bool,
+    /// Defer function objects for builtin method groups. See
+    /// [`Self::with_lazy_builtins`].
+    pub lazy_builtins: bool,
+    /// Reserve inline caches for each image function on its first call.
+    /// Source compilation and explicit unit publication are unaffected.
+    pub lazy_image_caches: bool,
 }
 
 impl From<RuntimeOptions> for RuntimeConfig {
@@ -388,13 +398,16 @@ impl From<RuntimeOptions> for RuntimeConfig {
         Self {
             options,
             compact_growth: false,
+            lazy_builtins: false,
+            lazy_image_caches: false,
         }
     }
 }
 
 impl RuntimeConfig {
-    /// Opt in to smaller growth steps and more frequent collection.
-    /// The heap cap and stack limits keep their defaults.
+    /// Defer builtin methods and image inline caches, grow storage in
+    /// smaller steps and collect more frequently. The heap cap and stack
+    /// limits keep their defaults.
     pub fn low_memory() -> Self {
         Self {
             options: RuntimeOptions {
@@ -403,7 +416,29 @@ impl RuntimeConfig {
                 ..RuntimeOptions::default()
             },
             compact_growth: true,
+            lazy_builtins: true,
+            lazy_image_caches: true,
         }
+    }
+
+    /// Defer builtin method functions. The keys and attributes
+    /// are installed in order, but reading a deferred method or its complete
+    /// descriptor can allocate a function and throw out of memory. The
+    /// function is local to this runtime. Enabled by [`Self::low_memory`]
+    /// and off in the default configuration.
+    #[must_use]
+    pub const fn with_lazy_builtins(mut self, enabled: bool) -> Self {
+        self.lazy_builtins = enabled;
+        self
+    }
+
+    /// Defer image caches to first entry. That call may run out of memory
+    /// before executing the body. Disable to check the entire image's cache
+    /// allocation at load time, as in the default configuration.
+    #[must_use]
+    pub const fn with_lazy_image_caches(mut self, enabled: bool) -> Self {
+        self.lazy_image_caches = enabled;
+        self
     }
 }
 
@@ -540,6 +575,8 @@ impl Runtime {
         }
         let realm = Realm {
             global,
+            lazy_builtins: config.lazy_builtins,
+            lazy_image_caches: config.lazy_image_caches,
             intrinsics: intrinsics.map(core::cell::Cell::new),
             names,
             symbols,
@@ -560,6 +597,10 @@ impl Runtime {
         };
         let out_of_memory = crate::builtins::install(&mut runtime.cx())?;
         runtime.set_intrinsic(Intrinsic::OutOfMemoryError, out_of_memory);
+        if config.lazy_builtins {
+            runtime.heap.trim_method_tables();
+        }
+        runtime.heap.finish_installation();
         // The heap pinned every atom so far: the realm's names and the
         // builtins' properties. From here atoms live as long as their holders.
         runtime.heap.set_atom_mode(crate::heap::AtomMode::Weak);
@@ -788,7 +829,8 @@ impl Runtime {
     }
 
     /// Validates `unit` and appends it to the code store. Its children must
-    /// be published first.
+    /// be published first. Cache reservation can collect and return
+    /// [`bytecode::ValidateErrorKind::OutOfMemory`] before publication.
     pub fn publish(&mut self, unit: CodeUnit) -> Result<CodeUnitId, ValidateError> {
         self.compiler().publish(unit)
     }
@@ -895,30 +937,28 @@ impl Runtime {
         );
         let mut sites = Vec::new();
         for (id, unit) in self.units().all() {
-            if unit.ic_base.get() == crate::bytecode::IC_UNRESERVED {
+            let Some(misses_by_pc) = stats.site_misses.get(&id) else {
                 continue;
-            }
-            for (pc, insn) in unit.code.iter().enumerate() {
-                if let Some(site) = insn.site() {
-                    let entry = (unit.ic_base.get() + site) as usize;
-                    let misses = stats.site_misses[entry];
-                    if misses > 0 {
-                        sites.push((misses, id, pc, *insn));
-                    }
+            };
+            for (&pc, &misses) in misses_by_pc {
+                if misses > 0 {
+                    let pc = pc as usize;
+                    sites.push((misses, id, pc, unit.code[pc]));
                 }
             }
         }
         sites.sort_by_key(|&(misses, id, pc, _)| (core::cmp::Reverse(misses), id, pc));
         for &(misses, id, pc, insn) in sites.iter().take(worst) {
             let unit = self.units().get(id);
-            let name = if unit.debug.name.is_empty() {
+            let name = if unit.debug_name.is_empty() {
                 "<anonymous>"
             } else {
-                &unit.debug.name
+                &unit.debug_name
             };
-            let key = match insn.op {
-                crate::bytecode::Opcode::New => String::new(),
-                _ => crate::vm::property::key_text(&self.heap, unit.key(insn)),
+            let key = if insn.has_key() {
+                crate::vm::property::key_text(&self.heap, unit.key(insn))
+            } else {
+                String::new()
             };
             let _ = writeln!(
                 out,
@@ -1084,21 +1124,36 @@ impl Runtime {
         let mut report = self.heap.report();
         let code = &mut report.code;
         code.static_units = self.code.len();
-        let mut bodies = crate::heap::hash::FxHashSet::default();
-        for (_, unit) in self.code.units() {
-            code.static_bytes += unit.own_bytes();
-            if unit.owns_shared() {
-                code.static_bytes += unit.shared_bytes();
-            } else if bodies.insert(alloc::sync::Arc::as_ptr(&unit.body)) {
-                code.shared_body_bytes += unit.shared_bytes();
-            }
-        }
-        for (_, unit) in self.units().all() {
+        code.static_metadata_bytes = self.code.header_bytes();
+        let mut shared = crate::heap::hash::FxHashSet::default();
+        for (id, unit) in self.units().all() {
             code.units += 1;
-            code.instructions += unit.code.len();
-            code.instruction_bytes += core::mem::size_of_val(&*unit.code);
-            code.position_bytes += core::mem::size_of_val(&*unit.debug.positions);
-            code.source_bytes += unit.source.as_ref().map_or(0, |source| source.len());
+            code.instructions = code.instructions.saturating_add(unit.code.len());
+            let bytes = core::mem::size_of_val(&*unit.code);
+            code.instruction_bytes = code.instruction_bytes.saturating_add(bytes);
+            if !id.is_dynamic() {
+                code.static_metadata_bytes += unit.own_table_bytes() + unit.shared_table_bytes();
+                code.static_bytes +=
+                    size_of::<crate::bytecode::CodeUnit>() + unit.own_table_bytes();
+                match unit.shared_code() {
+                    None => code.static_bytes += unit.shared_bytes(),
+                    Some(body) if shared.insert(body) => {
+                        code.shared_body_bytes += unit.shared_bytes();
+                    }
+                    Some(_) => {}
+                }
+                #[cfg(feature = "static-code")]
+                if unit.code.borrowed().is_some() {
+                    code.static_bytes -= bytes;
+                    code.borrowed_instruction_bytes =
+                        code.borrowed_instruction_bytes.saturating_add(bytes);
+                }
+                if unit.ic_base().is_none() {
+                    report.ic_deferred = report.ic_deferred.saturating_add(unit.ic_count as usize);
+                }
+            }
+            code.position_bytes += core::mem::size_of_val(unit.positions());
+            code.source_bytes += unit.source().map_or(0, |source| source.len());
         }
         report
     }
@@ -1215,17 +1270,12 @@ impl Runtime {
         let mut static_code = FxHashSet::default();
         let mut dynamic_code = FxHashSet::default();
         let name = |set: &mut FxHashSet<u32>, unit: &crate::bytecode::CodeUnit| {
-            for key in unit.keys.iter() {
-                if let crate::heap::atom::KeyKind::String(id) = key.kind() {
-                    set.insert(id.0);
-                }
-            }
-            set.extend(unit.name_atom.map(|id| id.0));
-            set.extend(unit.atoms.iter().map(|id| id.0));
+            set.extend(unit.key_atom_uses().map(|id| id.0));
+            set.extend(unit.atoms().iter().map(|id| id.0));
         };
         let (mut image_units, mut image_key_entries, mut own_key_entries) = (0, 0, 0);
         for (_, unit) in self.code.units() {
-            if unit.owns_shared() {
+            if unit.shared_code().is_none() {
                 name(&mut static_code, unit);
             } else {
                 image_units += 1;

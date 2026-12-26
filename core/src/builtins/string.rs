@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use oxide_regexp::unicode::CodeUnitBuf;
 use oxide_regexp::unicode::normalize::{NormalizationForm, normalize_with_limit};
 
-use super::joined::{Growth, Joined, building, fits, list_entry, within_bounds};
+use super::joined::{Growth, Joined, building, list_entry, within_bounds};
 use super::{
     Native, install_constructor, link_constructor, methods, string_repr, string_units, this_string,
     to_string_id,
@@ -133,7 +133,12 @@ pub(super) fn install(cx: &mut Cx<'_>) -> Result<(), HeapError> {
 }
 
 /// Defines `alias` on `object` as the function already at `name`.
-fn alias(cx: &mut Cx<'_>, object: ObjectId, alias: &str, name: &str) -> Result<(), HeapError> {
+fn alias(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    alias: &'static str,
+    name: &str,
+) -> Result<(), HeapError> {
     let key = cx.heap.property_key(name)?;
     let (slot, _) = cx.heap.lookup_own(object, key).expect("the method");
     let function = cx.heap.get_slot(object, slot);
@@ -742,32 +747,22 @@ pub(super) fn repeat(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     if count < 0.0 || count == f64::INFINITY {
         return Err(error::range_error(cx, "invalid repeat count"));
     }
-    let length = length(cx, string);
-    if length == 0 || count == 0.0 {
+    let len = length(cx, string);
+    if len == 0 || count == 0.0 {
         return Ok(Value::string(cx.realm.names.empty));
     }
-    if length as f64 * count > MAX_STRING as f64 {
+    if len as f64 * count > MAX_STRING as f64 {
         return Err(error::range_error(cx, "invalid string length"));
     }
-    built_at_once(cx, string, length * count as usize)?;
-    let repr = &cx.heap.string(string).repr();
-    let repr = match repr {
-        StringRepr::OneByte(bytes) => StringRepr::OneByte(bytes.repeat(count as usize).into()),
-        StringRepr::TwoByte(units) => StringRepr::from_units(&units.repeat(count as usize)),
-    };
-    string_repr(cx, repr)
-}
-
-/// The bounds of a text of `length` units, about to be built in one go from
-/// units as wide as those of `string`.
-fn built_at_once(cx: &mut Cx<'_>, string: StringId, length: usize) -> Result<(), Throw> {
-    error::work(cx, length)?;
-    let width = if cx.heap.string_is_one_byte(string) {
-        1
-    } else {
-        2
-    };
-    fits(cx, length * width)
+    if count == 1.0 {
+        return Ok(Value::string(string));
+    }
+    let len = len * count as usize;
+    error::work(cx, len)?;
+    cx.heap
+        .join_strings([(string, len)])
+        .map(Value::string)
+        .map_err(|e| error::heap_error(cx, e))
 }
 
 fn pad(cx: &mut Cx<'_>, site: CallSite, at_start: bool) -> Result<Value, Throw> {
@@ -780,37 +775,26 @@ fn pad(cx: &mut Cx<'_>, site: CallSite, at_start: bool) -> Result<Value, Throw> 
     }
     let filler = site.arg(cx, 1);
     let filler = if filler.is_undefined() {
-        None
+        cx.heap.intern(" ").map_err(|e| error::heap_error(cx, e))?
     } else {
-        Some(to_string_id(cx, filler)?)
+        to_string_id(cx, filler)?
     };
-    let filler_length = filler.map_or(1, |filler| cx.heap.string_len(filler));
-    if filler_length == 0 {
+    if cx.heap.string_len(filler) == 0 {
         return Ok(Value::string(string));
     }
-    if max as usize > MAX_STRING {
+    if max > MAX_STRING as u64 {
         return Err(error::range_error(cx, "invalid string length"));
     }
-    let fill_length = (max - length) as usize;
-    built_at_once(cx, filler.unwrap_or(string), max as usize)?;
-    let mut out = Joined::with_capacity(max as usize);
-    if !at_start {
-        out.push_string(cx, string);
+    if max == 1 {
+        return string_units(cx, &[cx.heap.string(filler).repr().unit(0)]);
     }
-    match filler {
-        None => out.push_byte_run(b' ', fill_length),
-        Some(filler) => {
-            let (whole, rest) = (fill_length / filler_length, fill_length % filler_length);
-            for _ in 0..whole {
-                out.push_string(cx, filler);
-            }
-            out.push_subject(cx, filler, 0..rest);
-        }
-    }
-    if at_start {
-        out.push_string(cx, string);
-    }
-    out.finish(cx)
+    error::work(cx, max as usize)?;
+    let fill = (filler, (max - length) as usize);
+    let text = (string, length as usize);
+    cx.heap
+        .join_strings(if at_start { [fill, text] } else { [text, fill] })
+        .map(Value::string)
+        .map_err(|e| error::heap_error(cx, e))
 }
 
 pub(super) fn pad_start(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
@@ -1290,7 +1274,7 @@ fn map_case(cx: &mut Cx<'_>, site: CallSite, upper: bool) -> Result<Value, Throw
                 }
             })
             .collect();
-        return string_repr(cx, StringRepr::OneByte(mapped));
+        return string_repr(cx, StringRepr::OneByte(mapped.into()));
     }
     let text = units(cx, string)?;
     // A Latin-1 result is made from its bytes, with no widening and
